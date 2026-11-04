@@ -974,6 +974,8 @@ Once triggered, automations execute a sequence of instructions in order. Here ar
         An error response emits no chunk and no **endChunk**: the error is only in `output`.
 
         **stream** option also accepts **target** and **options** fields from emit instruction.
+
+        With `maxResponseSize`, the response is not streamed but read whole within the limit, and **stream** is refused (see [Redirects and response size](#redirects-and-response-size)).
       </Tab>
       <Tab title="AWS SigV4">
         The `auth.awsv4` parameter allows configuring an access / secret access key pair to automatically sign your request with [**AWS Signature V4**](https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-authenticating-requests.html) :
@@ -1299,6 +1301,8 @@ Calls an HTTP endpoint.
 | `stream` | object | - | Emit each SSE chunk as an event instead of buffering. See the Fetch accordion above. |
 | `emitErrors` | boolean | `true` | When `true`, an HTTP error (4xx, 5xx) or a network failure emits a `runtime.fetch.failed` event. The run continues either way: the error is returned in `output`. |
 | `timeout` | number (ms) | `FETCH_HEADERS_TIMEOUT` / `FETCH_BODY_TIMEOUT` (300000) | Inactivity bound, applied both while waiting for the response headers and between two body chunks. It is not a total duration cap: a response that keeps sending is never interrupted, so a long LLM completion is left intact. |
+| `redirect` | `follow` \| `manual` \| `error` | `follow` | `follow` follows redirects transparently. `manual` returns the 3xx response itself, not as an error, so the automation can check its `location` header before following it. `error` fails the fetch with `UnexpectedRedirect`. See [Redirects and response size](#redirects-and-response-size). |
+| `maxResponseSize` | number (bytes, ≥ 1) | - | Maximum size of the response body, counted after decompression. Reading stops as soon as the limit is crossed and the fetch fails with `ResponseTooLarge`. Cannot be combined with `stream`. See [Redirects and response size](#redirects-and-response-size). |
 | `output` | string | - | Variable name receiving the response. |
 
 **Output:**
@@ -1307,13 +1311,45 @@ Calls an HTTP endpoint.
 |---|---|
 | Success (2xx) | The body, decoded from its content-type: JSON is parsed, text stays text, files, images and audio are binary. With `outputMode: detailed_response`: `{ body, headers, status }`. |
 | HTTP error (4xx, 5xx) | The error body, read as JSON when it looks like JSON, never base64-encoded. Add `outputMode: detailed_response` to get its `status` too. |
+| Redirect (3xx) with `redirect: manual` | Like a success, the body being read leniently like an error body. Use `outputMode: detailed_response` to get its `status` and `headers.location`. A body above `maxResponseSize` is dropped, the redirect is still returned. |
 | Network failure, or a 429, 502 or 503 (by default) still failing after the automatic retries | `{ error, response }`, whatever the `outputMode`. |
+| Redirect with `redirect: error`, or body above `maxResponseSize` | `{ error, response }`, whatever the `outputMode`, with `error.error` set to `UnexpectedRedirect` or `ResponseTooLarge`. For `ResponseTooLarge`, `response` keeps the `status` and `headers`, without the body. |
 
-**Raises:** only when the instruction is invalid (empty or malformed URL, forbidden host), or when a successful JSON response is not valid JSON. **Often chained with:** `set`, `conditions`, `repeat` (for streams).
+**Raises:** only when the instruction is invalid (empty or malformed URL, forbidden host, unknown `redirect` mode, `maxResponseSize` that is not a number of at least 1, or `maxResponseSize` combined with `stream`), or when a successful JSON response is not valid JSON. **Often chained with:** `set`, `conditions`, `repeat` (for streams).
 
 <Note>
 **Bounding a server that never answers.** Without `timeout`, a host that accepts the connection and then stays silent holds the automation for the underlying 300s default: the tool stays "running", the task stays in the working status and no error is raised. Set `timeout` on calls to endpoints you do not control, such as remote MCP servers, so a silent peer fails fast instead of freezing the run. Self-hosters can change the platform-wide defaults with `FETCH_HEADERS_TIMEOUT` and `FETCH_BODY_TIMEOUT`, see [Environment Variables](/self-hosting/kubernetes/environment-variables).
 </Note>
+
+#### Redirects and response size
+
+`redirect` and `maxResponseSize` let an automation fetch URLs it does not control, such as a page given by a user or an LLM, without trusting the remote server.
+
+```yaml
+- fetch:
+    url: '{{url}}'
+    redirect: manual
+    maxResponseSize: 5000000
+    outputMode: detailed_response
+    emitErrors: false
+    output: res
+# 3xx      → {{res.status}}, {{res.headers.location}}
+# overflow → {{res.error.error}} == "ResponseTooLarge", {{res.response.status}}
+```
+
+<Warning>
+**Following a redirect yourself.** With `redirect: follow`, the runtime follows redirects with the protections of its HTTP client. With `manual`, the automation decides where the next request goes, based on a `location` value sent by the remote server. Before following it:
+
+- treat `location` as untrusted: resolve it against the current URL, then check its scheme and host as you would the original URL;
+- refuse the platform's own origin (its API URL), so a remote site cannot make the automation call the platform on its behalf;
+- do not replay credentials (`Authorization`, cookies, API keys) when the origin changes.
+
+Each hop is a new `fetch`, so it goes through the forbidden hosts check, the rate limits and the audit trail like the first one. Bound the number of hops in your loop.
+</Warning>
+
+- **Size, not duration.** `maxResponseSize` bounds bytes. A server that sends slowly, or an event stream that only sends heartbeats, holds the fetch until the limit, the `timeout` (between two chunks) or the cancellation of the execution. Set `timeout` as well.
+- **Streams.** With `maxResponseSize`, a `text/event-stream` or AWS event stream response is not streamed: it is read whole, within the limit, and returned as its raw body (text for SSE). The `stream` option is refused with `maxResponseSize`, since no chunk would be emitted.
+- **Webhook calls.** A fetch to a webhook of a workspace on the same platform is executed as a direct automation call, without an HTTP request: `redirect` and `maxResponseSize` are validated but have no effect.
 
 <Note>
 **When the execution is cancelled**, `fetch` does not raise: it returns `{ aborted: true, error }`, and a streamed response ends with a frame carrying the same fields after everything received so far. See [Cancelling an execution](#cancelling-an-execution).
