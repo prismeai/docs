@@ -1302,7 +1302,7 @@ Calls an HTTP endpoint.
 | `emitErrors` | boolean | `true` | When `true`, an HTTP error (4xx, 5xx) or a network failure emits a `runtime.fetch.failed` event. The run continues either way: the error is returned in `output`. |
 | `timeout` | number (ms) | `FETCH_HEADERS_TIMEOUT` / `FETCH_BODY_TIMEOUT` (300000) | Inactivity bound, applied both while waiting for the response headers and between two body chunks. It is not a total duration cap: a response that keeps sending is never interrupted, so a long LLM completion is left intact. |
 | `redirect` | `follow` \| `manual` \| `error` | `follow` | `follow` follows redirects transparently. `manual` returns the 3xx response itself, not as an error, so the automation can check its `location` header before following it. `error` fails the fetch with `UnexpectedRedirect`. See [Redirects and response size](#redirects-and-response-size). |
-| `maxResponseSize` | number (bytes, ≥ 1) | - | Maximum size of the response body, counted after decompression. Reading stops as soon as the limit is crossed and the fetch fails with `ResponseTooLarge`. Cannot be combined with `stream`. See [Redirects and response size](#redirects-and-response-size). |
+| `maxResponseSize` | number (bytes, ≥ 1) | - | Maximum size of the response body, counted after decompression. Reading stops as soon as the limit is crossed and the fetch fails with `ResponseTooLarge`. A streamed response is refused with `StreamResponseRefused`. Cannot be combined with `stream`. See [Redirects and response size](#redirects-and-response-size). |
 | `output` | string | - | Variable name receiving the response. |
 
 **Output:**
@@ -1313,7 +1313,7 @@ Calls an HTTP endpoint.
 | HTTP error (4xx, 5xx) | The error body, read as JSON when it looks like JSON, never base64-encoded. Add `outputMode: detailed_response` to get its `status` too. |
 | Redirect (3xx) with `redirect: manual` | Like a success, the body being read leniently like an error body. Use `outputMode: detailed_response` to get its `status` and `headers.location`. A body above `maxResponseSize` is dropped, the redirect is still returned. |
 | Network failure, or a 429, 502 or 503 (by default) still failing after the automatic retries | `{ error, response }`, whatever the `outputMode`. |
-| Redirect with `redirect: error`, or body above `maxResponseSize` | `{ error, response }`, whatever the `outputMode`, with `error.error` set to `UnexpectedRedirect` or `ResponseTooLarge`. For `ResponseTooLarge`, `response` keeps the `status` and `headers`, without the body. |
+| Redirect with `redirect: error`, body above `maxResponseSize`, or streamed response with `maxResponseSize` | `{ error, response }`, whatever the `outputMode`, with `error.error` set to `UnexpectedRedirect`, `ResponseTooLarge` or `StreamResponseRefused`. For `ResponseTooLarge` and `StreamResponseRefused`, `response` keeps the `status` and `headers`, without the body. |
 
 **Raises:** only when the instruction is invalid (empty or malformed URL, forbidden host, unknown `redirect` mode, `maxResponseSize` that is not a number of at least 1, or `maxResponseSize` combined with `stream`), or when a successful JSON response is not valid JSON. **Often chained with:** `set`, `conditions`, `repeat` (for streams).
 
@@ -1335,6 +1335,7 @@ Calls an HTTP endpoint.
     output: res
 # 3xx      → {{res.status}}, {{res.headers.location}}
 # overflow → {{res.error.error}} == "ResponseTooLarge", {{res.response.status}}
+# stream   → {{res.error.error}} == "StreamResponseRefused", {{res.response.status}}
 ```
 
 <Warning>
@@ -1347,8 +1348,8 @@ Calls an HTTP endpoint.
 Each hop is a new `fetch`, so it goes through the forbidden hosts check, the rate limits and the audit trail like the first one. Bound the number of hops in your loop.
 </Warning>
 
-- **Size, not duration.** `maxResponseSize` bounds bytes. A server that sends slowly, or an event stream that only sends heartbeats, holds the fetch until the limit, the `timeout` (between two chunks) or the cancellation of the execution. Set `timeout` as well.
-- **Streams.** With `maxResponseSize`, a `text/event-stream` or AWS event stream response is not streamed: it is read whole, within the limit, and returned as its raw body (text for SSE). The `stream` option is refused with `maxResponseSize`, since no chunk would be emitted.
+- **Size, not duration.** `maxResponseSize` bounds bytes. A server that sends slowly holds the fetch until the limit, the `timeout` (between two chunks) or the cancellation of the execution. Set `timeout` as well.
+- **Streams.** A stream is consumed as it arrives, not accumulated, so a byte limit cannot bound it. With `maxResponseSize`, a successful `text/event-stream` or AWS event stream response is refused: its body is cancelled, the connection closed, and the fetch fails with `StreamResponseRefused`, keeping the `status` and `headers`. An error response (status 400 or above) labelled as a stream is read as a plain body, within the limit. The `stream` option is refused with `maxResponseSize` too. To call a streaming endpoint, leave `maxResponseSize` unset.
 - **Webhook calls.** A fetch to a webhook of a workspace on the same platform is executed as a direct automation call, without an HTTP request: `redirect` and `maxResponseSize` are validated but have no effect.
 
 <Note>
