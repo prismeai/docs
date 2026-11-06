@@ -264,6 +264,99 @@ Adding a new front domain later is then a three-line change: add it to `global.c
 
 ---
 
+## WebSocket connections and voice sessions
+
+Voice sessions with an agent run over a WebSocket that the runtime serves itself, with no dedicated pod. The client connects to `wss://<api host>/v2/workspaces/<workspace>/ws/<path>` and the api-gateway forwards the connection to the runtime. A workspace declares such an endpoint with a `when.ws` trigger: Agent Factory declares the voice one, `/v2/workspaces/slug:agent-factory/ws/v1/agents/<agent id>`.
+
+### Route the connections through the api-gateway
+
+The `prismeai-core` chart adds the route to the api-gateway ConfigMap, on by default:
+
+```yaml
+prismeai-api-gateway:
+  config:
+    workspaceWs:
+      enabled: true
+```
+
+Set it to `false` only while the platform still runs an api-gateway image from before WebSocket triggers. That image cannot keep the WebSocket upgrades apart: once the route has received a request, the runtime would also take the upgrades of `/socket.io`, which carry the live updates of the platform.
+
+If you maintain the gateway ConfigMap yourself, add the endpoint, its pipeline, and the `pathFilter` of the `sockets` pipeline:
+
+```yaml
+endpoints:
+  workspaceWs:
+    path: '/v2/workspaces/:workspaceId/ws/*'
+
+pipelines:
+  - name: sockets
+    endpoints:
+      - socket.io
+    policies:
+      - authentication: {}
+      - proxy:
+          service: events
+          websockets: true
+          pathFilter: '/socket.io'
+
+  - name: workspaceWs
+    endpoints:
+      - workspaceWs
+    policies:
+      - authentication:
+          optional: true
+      - proxy:
+          service: runtime
+          websockets: true
+          pathFilter: '/v2/workspaces/:workspaceId/ws/'
+```
+
+Without the route, the connection closes before it opens (code `1006` in a browser) and nothing reaches the runtime logs.
+
+### Keep the connections open
+
+A voice session lasts up to 30 minutes. The runtime pings the client every 10 seconds (`WS_PING_INTERVAL_MS`), so that the idle timeouts on the way do not close it: 60 seconds on the nginx ingress, 20 seconds on the api-gateway proxy. If a load balancer in front of the platform closes idle connections sooner, lower `WS_PING_INTERVAL_MS` under its timeout.
+
+The runtime connects to the speech providers itself, without `HTTP_PROXY` / `HTTPS_PROXY`: allow its direct egress to them, see [Network policies](/self-hosting/kubernetes/network-policies).
+
+### Size and protect the runtime
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `WS_MAX_CONNECTIONS`<br/>Helm: `prismeai-runtime.env` | `200` | Open WebSocket connections on each runtime replica. Past it, a new connection is refused with `503`. Add runtime replicas rather than raising it far: the voice sessions share the replica with the automations. |
+| `WS_DISABLED_MODULES`<br/>Helm: `prismeai-runtime.env` | - | Emergency switch. `voice` refuses every new voice session with `503`, whatever the workspaces declare. |
+| `VOICE_MAX_SESSION_MS`<br/>Helm: `prismeai-runtime.env` | `1800000` (30 min) | Maximum duration of a voice session. |
+| `VOICE_IDLE_MS`<br/>Helm: `prismeai-runtime.env` | `120000` (2 min) | A session where the user has not spoken for this long, with no answer playing, is closed. An open microphone streams silence, which the transcription provider bills all the same. |
+| `VOICE_DRAIN_MS`<br/>Helm: `prismeai-runtime.env` | `20000` | When a runtime pod stops, the voice turns still running have this long to finish, so that their answers are stored. Keep it under the termination grace period of the pod (the chart sets none, so 30 seconds, the Kubernetes default). |
+
+### Voice quotas
+
+The LLM Gateway, not the runtime, sets the quotas of each user, whatever their organization. They live in its workspace configuration, under `config.value.voice.quotas.per_user`:
+
+```yaml
+# workspaces/llm-gateway/index.yml
+config:
+  value:
+    voice:
+      quotas:
+        per_user:
+          sessions_per_hour: 20
+          minutes_per_day: 120
+          session_minutes: 30
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `sessions_per_hour` | `20` | Voice sessions a user may open per hour. |
+| `minutes_per_day` | `120` | Voice session time a user may spend per 24 hours. A session counts the time it stays open, whether the user speaks or not. |
+| `session_minutes` | `30` | Time one session reserves when it opens. Keep it equal to `VOICE_MAX_SESSION_MS`. |
+
+A missing or `0` value falls back to its default. Both windows start with the first use and are fixed, not sliding. When a session opens, it reserves the rest of the daily time, up to `session_minutes`. The runtime closes the session once that reservation is used, and gives back what the session did not use when it ends. A session refused for its quota closes with `QUOTA_EXCEEDED`, and the message tells the user when to try again.
+
+To deploy the keys, edit `index.yml` and run a platform pull, or change them live with `PATCH /v2/workspaces/{workspaceId}/config`, as described in [Model governance](/products/ai-governance/model-governance). That endpoint replaces the whole `value` object: send the complete configuration.
+
+---
+
 ## Event retention and cleanup
 
 The platform produces a large volume of activity events. Tune retention or you'll outgrow your Elasticsearch or OpenSearch cluster.
