@@ -112,7 +112,8 @@ Both are supported. 4 vCPU nodes remain the reference, and Performance runs fine
 
 | Service       | CPU request | Memory request | Memory limit | HPA min / max |
 |---------------|-------------|----------------|--------------|---------------|
-| functions     | 400m        | 1.5Gi          | 2Gi          | 1 / 6         |
+| functions — `node`   | 300m        | 1Gi            | 1.5Gi        | 1 / 6         |
+| functions — `python` | 100m        | 700Mi          | 1.2Gi        | (same pod)    |
 | crawler       | 1500m       | 3Gi            | 3Gi          | 1 / 4         |
 | searchengine  | 100m        | 200Mi          | 400Mi        | 1 / 4         |
 
@@ -120,9 +121,41 @@ Both are supported. 4 vCPU nodes remain the reference, and Performance runs fine
 
 | Service       | CPU request | Memory request | Memory limit | HPA min / max |
 |---------------|-------------|----------------|--------------|---------------|
-| functions     | 1500m       | 1500Mi         | 3Gi          | 2 / 5         |
+| functions — `node`   | 1000m       | 1Gi            | 2Gi          | 2 / 5         |
+| functions — `python` | 1000m       | 1Gi            | 2Gi          | (same pod)    |
 | crawler       | 3000m       | 5Gi            | 5Gi          | 2 / 5         |
 | searchengine  | 1500m       | 500Mi          | 500Mi        | 2 / 5         |
+
+---
+
+## Functions sizing
+
+The `prismeai-functions` pod runs two containers from the same image, sized separately:
+
+- **`node`** (`node.resources`): the Functions API and the JavaScript functions, which make most of the custom code. NodeJS's heap is sized at 70 % of its memory limit, unless `nodejsOldSpaceSize` is set.
+- **`python`** (`python.resources`): the Python API and its processes (`KERNEL_POOL_SIZE`, 10 by default), which only run the Python functions. The products do not use them out of the box: only some optional capabilities do, such as the Code Interpreter, the Word and PowerPoint apps and MCP servers, or the DOCX structure parsing of the SharePoint connector. Its memory limit is also what Python functions are kept below, see [Python Memory Management](/self-hosting/entreprise/functions#python-memory-management).
+
+Both are required: the chart fails to render, and `helm upgrade` stops before applying anything, until `node.resources` and `python.resources` both set `limits.memory`. The former `resources` value is no longer read.
+
+```yaml
+prismeai-functions:
+  node:
+    resources:
+      requests:
+        cpu: 300m
+        memory: 1Gi
+      limits:
+        memory: 1.5Gi
+  python:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 700Mi
+      limits:
+        memory: 1.2Gi
+```
+
+Idle, the 10 Python processes hold about 540Mi, and NodeJS about 125Mi. Size the `python` container on the Python functions you actually run. Without any, the recommended values are enough, and lowering `KERNEL_POOL_SIZE` lowers its idle footprint; keep its limit well above that footprint, as Python functions can only use the memory left below 90 % of it. With memory-hungry ones (large documents, data processing), raise its limit.
 
 ---
 
@@ -301,7 +334,7 @@ kubectl logs <pod> -n <namespace> --previous
 kubectl describe pod <pod> -n <namespace> | grep -i oom
 ```
 - For `runtime`, check `BROKER_EMIT_MAXLEN`; very large events can spike memory.
-- For `functions`, check `NODE_OPTIONS=--max-old-space-size=...` matches the container memory limit.
+- For `functions`, check which container was killed: `node` or `python`. NodeJS's heap is sized at 70 % of the `node` container's memory limit, or `nodejsOldSpaceSize`; a `NODE_OPTIONS` set through `env` is ignored. See [Functions sizing](#functions-sizing).
 - Raise the memory request **and** limit together.
 </Accordion>
 
