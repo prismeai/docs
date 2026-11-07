@@ -44,6 +44,12 @@ To turn on deployment from GitLab:
 3. In GitLab, **Settings > Webhooks**: add `https://leaves.mintlify.com/gitlab-webhook` with the dashboard's webhook token as **Secret token**, and tick **Merge request events** only, for preview deployments. Leave **Push events** off: the `deploy` job already deploys `main`, and the webhook would deploy it a second time, outside the pipeline.
 4. Uninstall the Mintlify GitHub App from the GitHub repository.
 
+### Previewing a merge request
+
+In a merge request pipeline, play the manual **`pages`** job. It exports the docs as a static site (`mint export`) and publishes it on this project's GitLab Pages site, https://docs-0c2bd9.gitlab.io, visible to project members only. The merge request then shows it as the `preview` environment (**View app**).
+
+The project's GitLab plan has a single Pages site, so a preview replaces the one before it: the `preview` environment shows which merge request was published last. The export takes about four minutes. The preview stays online until the next one replaces it.
+
 ### Merging the docs with their code
 
 A docs merge request that documents a code change names the code merge requests on a `Code:` line of its description, with full references or URLs:
