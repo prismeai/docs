@@ -1,14 +1,19 @@
 # Checks the docs with the Mintlify CLI on every merge request and on main,
 # then deploys main to https://docs.prisme.ai through the Mintlify API.
+# On dev, merges the docs merge requests whose code is merged (merge-linked-docs).
 # Setup (CI/CD variables, Mintlify webhook): see "Deploying from GitLab" in README.md.
 
 workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == "main"
+    # merge-linked-docs: pipeline schedules, "Run pipeline", and the trigger called by the code repositories
+    - if: $CI_COMMIT_BRANCH == "dev" && $CI_PIPELINE_SOURCE =~ /^(schedule|web|trigger|api)$/
 
 stages:
   - check
+  - merge
+  - preview
   - deploy
 
 default:
@@ -26,6 +31,10 @@ default:
       - .npm/
   before_script:
     - npm install --global --cache .npm --prefer-offline --no-audit --no-fund mint@4
+  rules:
+    - if: $CI_COMMIT_BRANCH == "dev"
+      when: never
+    - when: on_success
   # main does not pass these checks yet: switch to blocking once it does.
   allow_failure: true
 
@@ -38,6 +47,41 @@ broken-links:
   extends: .mint
   script:
     - mint broken-links
+
+merge-linked-docs:
+  stage: merge
+  rules:
+    - if: $CI_COMMIT_BRANCH == "dev"
+  interruptible: false
+  resource_group: merge-linked-docs
+  script:
+    - node .gitlab/ci/merge-linked-docs.mjs
+
+# Manual preview of a merge request on the project's GitLab Pages site (members only).
+# Our plan has one Pages site per project: each run replaces the previous preview.
+pages:
+  extends: .mint
+  stage: preview
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
+  allow_failure: true
+  interruptible: false
+  resource_group: pages
+  environment:
+    name: preview
+    url: $CI_PAGES_URL
+  script:
+    # static export served under the path of the Pages URL, if any
+    - base_path=$(echo "$CI_PAGES_URL" | sed -E 's#^https?://[^/]+##')
+    - mint export --output preview.zip ${base_path:+--base-path "$base_path"}
+    - unzip -q preview.zip -d public
+    - rm preview.zip
+  artifacts:
+    paths:
+      - public
+    expire_in: 1 day
 
 deploy:
   stage: deploy
