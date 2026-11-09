@@ -591,7 +591,7 @@ Each instruction node serializes to a single DSUL key. The table below lists eve
 | Parallel (All) | `all` | `do: [instructions]` | Execute branches concurrently and wait for all of them. |
 | Try / Catch | `try` | `do`, `catch` | Recover from errors raised by inner instructions. |
 | Run Module | `run` | `module`, `function`, `parameters`, `output` | Call a built-in runtime module (e.g. `secrets`, `collections`). |
-| Rate Limit | `rateLimit` | `name`, `limit`, `window`, `output` | Enforce a sliding-window rate limit. |
+| Rate Limit | `rateLimit` | `name`, `consumer`, `limit`, `window`, `consume`, `break`, `output` | Limit calls per consumer over a fixed time window. See [`rateLimit`](#ratelimit). |
 | Auth Token | `auth` | `workspace` (bool), `output` | Issue a short-lived JWT for the current user or workspace. |
 | Create User Topic | `createUserTopic` | `topic`, `userIds` | Create a multi-user real-time topic. |
 | Join User Topic | `joinUserTopic` | `topic` | Subscribe the current user to an existing topic. |
@@ -1069,7 +1069,7 @@ Once triggered, automations execute a sequence of instructions in order. Here ar
     filters are joined with `AND`.
   </Accordion>
   <Accordion title="Rate Limit Instruction" icon="gauge">
-    Control resource usage with rate limiting.
+    Limit how many times each consumer (a user, for instance) runs a step over a fixed time window. By default, a call over the limit stops the automation with a `TooManyRequests` error. With `break: false`, the instruction returns `ok: false` instead, so the automation can branch on it. All parameters and outputs are in the [`rateLimit` reference](#ratelimit).
 
     ```yaml
     - rateLimit:
@@ -1077,6 +1077,7 @@ Once triggered, automations execute a sequence of instructions in order. Here ar
         window: 60  # In seconds (1 minute)
         limit: 5    # Maximum 5 calls per minute
         consumer: "{{user.id}}"  # Per-user limit
+        break: false             # Return ok: false instead of stopping
         output: limits
     - conditions:
         "{{limits.ok}}":
@@ -1492,17 +1493,73 @@ The slug is the raw YAML **key**, and instruction keys are **not** interpolated 
 
 ### `rateLimit`
 
-Enforces a sliding-window rate limit.
+Counts calls per consumer over a fixed time window. By default, a call over the limit stops the automation.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `name` | string (required) | - | Identifier shared across automations that should share the limit. |
-| `limit` | number (required) | - | Maximum events in the window. |
-| `window` | number (seconds, required) | - | Sliding-window size. |
-| `consumer` | expression | global | Partition key (e.g. `"{{user.id}}"` for per-user limits). |
-| `output` | string | - | Variable receiving `{ ok, retryAfter, remaining, limit, window, consumer }`. |
+| `name` | string (required) | - | Limit identifier. Every `rateLimit` with the same `name` in a workspace shares the same counters, across automations; give it the same `limit` and `window` everywhere. Workspaces never share counters. |
+| `consumer` | string (required) | - | Who the limit applies to. Each value gets its own counter, e.g. `"{{user.id}}"` for a per-user limit. For a single limit shared by every caller, pass a constant such as `all`. |
+| `limit` | number (required) | - | Maximum number of points a consumer can use over the window. |
+| `window` | number (seconds, required) | - | Length of the fixed window. |
+| `consume` | number | `1` | Points this call uses. |
+| `break` | boolean | `true` | `true`: a call over the limit stops the automation with a `TooManyRequests` error. `false`: the instruction returns `ok: false` and the automation goes on. |
+| `output` | string | - | Variable receiving `{ name, ok, retryAfter, limit, window, remaining, consumer, requested }`. |
 
-**Output:** the limit state. **Does not raise**; branch on `output.ok` to decide what to do.
+**Fixed window, per consumer.** A consumer's counter starts at its first call and is deleted when the window ends; the next call starts a new window. With `window: 2592000` (30 days), a user's window opens at their first call and closes 30 days later: it is neither a sliding window nor a calendar month. Calls over the limit do not extend the window. A new `window` value only applies to counters created after the change.
+
+**Output:**
+
+| Field | Description |
+|---|---|
+| `ok` | `true` when the call fits in the limit, `false` when it goes over. |
+| `remaining` | Points left in the consumer's current window. |
+| `retryAfter` | Seconds until the consumer's window ends and its counter restarts. |
+| `requested` | Points this call asked for (`consume`). |
+| `name`, `limit`, `window`, `consumer` | The values used for this call. |
+
+**When the limit is reached:**
+
+- With `break: true` (default), the instruction raises `TooManyRequests` and the automation stops. The error `details` carry the output fields above. If the error reaches a webhook response, the caller gets HTTP 429 with a `Retry-After` header in whole seconds. A [`try` / `catch`](#try--catch) around the instruction catches it, with `{{$error.error}}` set to `TooManyRequests`.
+- With `break: false`, nothing is raised: branch on `output.ok`.
+
+**Raises:**
+
+- `InvalidArgumentsError` when `name`, `consumer`, `limit` or `window` is missing, empty or `0`.
+- `TooManyRequests` when the limit is reached, unless `break` is `false`.
+- The store's own error when Redis cannot be reached or refuses the write. It is never reported as a reached limit, even with `break: false`.
+
+Example: 200 calls per user every 30 days, with an explicit answer once the quota is used up.
+
+```yaml
+- rateLimit:
+    name: llmCalls
+    consumer: "{{user.id}}"
+    window: 2592000   # 30 days, in seconds
+    limit: 200        # calls per user over the window
+    break: false      # return ok: false instead of stopping
+    output: quota
+- conditions:
+    "{{quota.ok}}":
+      - fetch:
+          url: https://api.example.com/completions
+          method: post
+          body:
+            prompt: "{{body.prompt}}"
+          output: answer
+      - set:
+          name: output
+          value: "{{answer}}"
+    default:
+      - set:
+          name: output
+          value:
+            error: Monthly limit reached
+            retryAfter: "{{quota.retryAfter}}"   # in seconds
+```
+
+<Note>
+**Where the counters live (self-hosted platforms).** Each consumer has one Redis key, `runtime:ratelimiter:<workspaceId>:<name>:<consumer>`, created at its first call and expiring with its window: a consumer that does not call uses no memory. The runtime uses the Redis set by `RATE_LIMITS_STORAGE_HOST`, with `RATE_LIMITS_STORAGE_USER`, `RATE_LIMITS_STORAGE_PASSWORD` and `RATE_LIMITS_STORAGE_TLS_CA_FILE`. Without `RATE_LIMITS_STORAGE_HOST`, it uses the contexts Redis (`CONTEXTS_CACHE_*`). For limits with many consumers or long windows, use a dedicated Redis and choose its eviction policy: an evicted counter restarts at zero, and a full Redis without eviction makes the instruction fail. See [Environment Variables](/self-hosting/kubernetes/environment-variables#redis-configuration).
+</Note>
 
 ### `auth`
 
