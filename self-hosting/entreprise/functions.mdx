@@ -58,11 +58,10 @@ Configure the Functions Microservice with the following environment variables:
   | `PYTHON_PACKAGES_AUTO_INSTALL`   | Comma-separated list of pip packages to install at startup (supports version notation like `pandas==2.0.0`). Packages listed here are automatically added to `PYTHON_PACKAGES_WHITELIST_IMPORT` so they remain importable.        |                                      |
   | `PYTHON_PACKAGES_DIR`            | Path to the custom python packages install directory        | data/functions-py/packages/ |
   | `PYTHON_PACKAGES_WHITELIST_IMPORT` | Comma-separated list of allowed third-party packages for import. Automatically extended with packages from `PYTHON_PACKAGES_AUTO_INSTALL`.              | numpy, pandas, tabulate, dateparser, urllib3, requests, pptx, docx                                     |
-  | `KERNEL_MEMORY_WATCH`            | Whether Python functions are kept below `KERNEL_MEMORY_PRESSURE_PERCENT` of the container memory limit (see [Python Memory Management](#python-memory-management)). `false` lets a single function use all the container memory again. | `true` |
-  | `KERNEL_MEMORY_PRESSURE_PERCENT` | Percentage of the container memory limit that Python functions are kept below. The rest is a safety margin for Node and for memory that grows faster than it is checked. | `90` |
-  | `KERNEL_MEMORY_LIMIT_MB`         | Optional maximum resident memory of a single Python function, in MB, on top of the container-wide rule. `0` means no per-function limit. | `0` |
-  | `KERNEL_MEMORY_WATCH_INTERVAL_MS`| Interval between two checks of the container memory, in milliseconds. | `50` |
-  | `KERNEL_BLAS_THREADS`            | Threads numpy's BLAS library may use in each Python process (`OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`). Each thread reserves its own buffer, which counts towards the memory a function may reserve. | `4` |
+  | `KERNEL_MEMORY_WATCH`            | Keeps Python functions below `KERNEL_MEMORY_PRESSURE_PERCENT` of their container's memory limit (see [Python Memory Management](#python-memory-management)). `false` lets a single function use all the container memory again. | `true` |
+  | `KERNEL_MEMORY_PRESSURE_PERCENT` | Percentage of the container memory limit that Python functions are kept below. | `90` |
+  | `KERNEL_MEMORY_LIMIT_MB`         | Optional memory limit of each Python function, in MB. `0` means no per-function limit. | `0` |
+  | `KERNEL_BLAS_THREADS`            | Threads numpy may use in each Python process. More threads can speed up computations, but use more memory. | `4` |
 
   #### Default `PYTHON_BUILTIN_MODULES`
 
@@ -164,84 +163,19 @@ When deploying the Functions Microservice, consider the following resource recom
 
 ## Python Memory Management
 
-Python functions run in a pool of Python processes (`KERNEL_POOL_SIZE`, 10 by default). On Kubernetes, they run in their own `python` container, next to the NodeJS container of the same pod, each with its own memory limit (`python.resources` and `node.resources` in the `prismeai-functions` chart, see [Kubernetes resources](/self-hosting/kubernetes/resources#functions-sizing)). When a container reaches its memory limit, the Linux OOM killer stops processes in it. On Kubernetes 1.28+ with cgroup v2, it stops **the whole container** (`memory.oom.group`): with Python in its own container, the NodeJS functions are spared, but every Python function in progress fails.
+Python functions run in a pool of Python processes (`KERNEL_POOL_SIZE`, 10 by default). On Kubernetes, they run in their own `python` container of the functions pod, with its own memory limit (`python.resources` in the `prismeai-functions` chart, see [Kubernetes resources](/self-hosting/kubernetes/resources#functions-sizing)).
 
-To avoid this, the Python service checks the container memory every `KERNEL_MEMORY_WATCH_INTERVAL_MS` (50 ms) and keeps Python functions below a **threshold**: `KERNEL_MEMORY_PRESSURE_PERCENT` (90 %) of the container memory limit. Two mechanisms work together.
+To keep this container from running out of memory and restarting, Python functions are kept below `KERNEL_MEMORY_PRESSURE_PERCENT` (90 %) of its memory limit:
 
-### Key notions
+- **A function needing more memory than what is left fails with `MemoryLimitExceeded`**, instead of making the container restart. The other functions, Python and JavaScript, keep running.
+- **When the container gets close to its limit all the same**, the Python functions using the most memory are stopped with `MemoryLimitExceeded`, and idle Python processes that kept memory from earlier runs are restarted, without failing any function.
+- **With `KERNEL_MEMORY_LIMIT_MB`**, each Python function is also limited on its own, even when the container has memory left. Use it to keep one workspace from taking the memory of the others.
 
-| Notion | Meaning |
-| --- | --- |
-| **Container memory limit** | The memory limit of the container (`resources.limits.memory` on Kubernetes), read from its cgroup. |
-| **Used memory** | What the container really uses and cannot free: its memory usage, minus the file cache Linux can reclaim. This is what the OOM killer and Kubernetes look at. |
-| **Threshold** | `KERNEL_MEMORY_PRESSURE_PERCENT` of the limit. For a 3 GB container: about 2,765 MB. |
-| **Headroom** | Threshold − used memory: what Python functions may still take. |
-| **Reserved memory** | Memory a process has asked for. Linux only gives it physical memory when the process writes to it (for instance, `numpy.zeros` reserves its whole array at once but fills it later). |
-
-### 1. A reservation limit for each Python process
-
-Linux can limit the memory each process may **reserve** (its `RLIMIT_AS`). Past that limit, an allocation fails at once: Python raises `MemoryError`, before any memory is used. The function then fails with a `MemoryLimitExceeded` error, and its Python process restarts so that it frees all the memory it held.
-
-At every check, each Python process gets a new limit: **its current size plus its share of the headroom**. A process counts as **growing** when its memory increased since the previous check. Its share is:
-
-```
-share = headroom / (number of OTHER processes growing + 1)
-```
-
-- a function growing alone may take all the headroom: a function that fits in the container still runs;
-- functions that wait (on an HTTP call, a sleep) or compute without allocating do not count as growing: they take nothing from the others' shares;
-- when another process grows, a process keeps room for it: two processes growing get half of the headroom each.
-
-The shares are ceilings, not reservations: added together, they can exceed the headroom. That is safe as long as the processes do not all use their share within the same check interval. If they do, the second mechanism makes up for it.
-
-Limits are recalculated at every check from the memory really used, so they follow it both ways: as a function eats memory, the headroom shrinks, and so do the limits of all the other processes, including those not growing. When memory is freed, they go up again. No setting controls how fast they change: they are recalculated every `KERNEL_MEMORY_WATCH_INTERVAL_MS`, and each process applies its new limit within 20 ms.
-
-A limit is never raised on demand: it is already in place when a function allocates, and Linux checks it at that very moment. So whether an allocation succeeds depends on what the other functions are doing at that moment.
-
-**Example** — 3 GB container (3,072 MB), threshold 2,765 MB, about 650 MB used by the services and the 10 idle Python processes of about 80 MB each:
-
-| Step | What happens | Limits |
-| --- | --- | --- |
-| Idle | Used: 650 MB, headroom: 2,115 MB. No process growing. | All: 80 + 2,115 ≈ **2,195 MB** |
-| A allocates 500 MB at once | 500 MB ≤ its share of 2,115 MB: accepted at once | Unchanged until the next check |
-| Next check, 50 ms later | Used: 1,150 MB, headroom: 1,615 MB. A grew. | A: 580 + 1,615 / (0 + 1) = **2,195 MB**. Each other one, B included: 80 + 1,615 / (1 + 1) ≈ **890 MB**, keeping room for A |
-| B allocates 600 MB at once | 600 MB ≤ its share of 807 MB: accepted | |
-| …or B allocates 1 GB at once | 1 GB > 807 MB: refused on the spot (`MemoryError`), although 1,615 MB were left, as half of it was kept for A | B fails with `MemoryLimitExceeded` and restarts |
-| …or B allocates 1 GB once A has stopped growing | A no longer counts as growing: B's share is the whole headroom again | Accepted |
-| A keeps growing, step by step | At each check, its limit is its size plus the headroom left | Once the headroom is used up: `MemoryError` for A |
-
-Because the limit applies when memory is reserved, before it is used, this mechanism needs no reaction time: an allocation that does not fit is refused on the spot.
-
-### 2. Stopping the functions holding the most memory
-
-Some memory gets past the first mechanism:
-
-- memory reserved within the limit, then filled (`numpy.zeros` then writing to it);
-- several functions that start growing within the same check interval: none of them counted as growing at the previous check, so each one may reserve the whole headroom;
-- memory used by the other processes of the container (NodeJS, when it runs in the same container as Python, as with Docker Compose).
-
-So when used memory goes above the threshold all the same, the Python service frees the **Python processes holding the most memory**, largest first, as many as it takes to get back below the threshold:
-
-- a process running a function is stopped: its function fails with `MemoryLimitExceeded`, and the process restarts;
-- an idle process that kept memory from its past runs (Python does not always give freed memory back) is restarted: no function fails.
-
-Until the freed processes have given their memory back, the other processes may not grow at all.
-
-The other Python functions, the NodeJS functions and the rest of the platform keep running.
-
-### Per-function limit
-
-`KERNEL_MEMORY_LIMIT_MB` additionally bounds each function: a function using more than this is stopped with `MemoryLimitExceeded`, even when the container has memory left, and an idle process holding more than this is restarted. Use it to keep one workspace from taking all the memory of the others.
-
-### Limits
-
-<Warning>
-  These mechanisms make an OOM very unlikely, but cannot rule it out: the second one reacts within a check interval, and memory written fast enough can fill the 10 % safety margin before that. In practice, this takes several functions writing gigabytes of memory at full speed at the very same moment. Even then, only the Python container restarts: on Kubernetes, the NodeJS functions run in another container and keep running.
-</Warning>
-
-- Without a memory limit on the container, Python functions are not limited.
-- A Python function may use the memory left below 90 % of the container limit, instead of all of it. One that needs more now fails with `MemoryLimitExceeded` instead of making the container restart. Set `KERNEL_MEMORY_WATCH=false` to go back to the previous behavior.
-- The reservation limit is set by each Python process itself. A function allowed to import the `resource` module (excluded from `PYTHON_BUILTIN_MODULES` by default) could raise it, but would still be stopped by the second mechanism.
+<Note>
+  - These protections make a restart of the `python` container very unlikely, but cannot rule it out when several functions fill memory very fast at the same moment. Even then, the JavaScript functions keep running, in their own container.
+  - Without a memory limit on the container, Python functions are not limited.
+  - A Python function can use the memory left below 90 % of the container limit, not all of it. Set `KERNEL_MEMORY_WATCH=false` to let a single function use all the container memory again.
+</Note>
 
 ## Microservice Testing
 
