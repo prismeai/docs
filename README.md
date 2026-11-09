@@ -32,13 +32,19 @@ Mintlify deploys `main` to https://docs.prisme.ai on every push that changes fil
 
 ### Checking the docs
 
-`.gitlab-ci.yml` runs **`validate`** and **`broken-links`** (`mint validate` and `mint broken-links`) on every merge request and on `main`. They do not block yet, because `main` still has errors; make them blocking (`allow_failure: false`) once `main` passes.
+The GitLab copy of this repository ([prisme.ai/docs](https://gitlab.com/prisme.ai/docs)) runs `.gitlab-ci.yml`:
 
-### Previewing a merge request
+- **`validate`** and **`broken-links`** run `mint validate` and `mint broken-links` on every merge request and on `main`. They do not block yet, because `main` still has errors; make them blocking (`allow_failure: false`) once `main` passes.
+- **`pages`** runs on every push to `dev`. It exports the docs as a static site (`mint export`) and publishes it on this project's GitLab Pages site, https://docs-0c2bd9.gitlab.io, visible to project members only, as the `integration` environment. The export takes about four minutes.
+- Mintlify deploys `main` to https://docs.prisme.ai itself, through its GitLab webhook.
 
-In a merge request pipeline, play the manual **`pages`** job. It exports the docs as a static site (`mint export`) and publishes it on this project's GitLab Pages site, https://docs-0c2bd9.gitlab.io, visible to project members only. The merge request then shows it as the `preview` environment (**View app**).
+The project's GitLab plan has a single Pages site and no parallel deployments, so merge requests have no GitLab Pages preview.
 
-The project's GitLab plan has a single Pages site, so a preview replaces the one before it: the `preview` environment shows which merge request was published last. The export takes about four minutes. The preview stays online until the next one replaces it.
+To turn on deployment from GitLab:
+
+1. In the Mintlify dashboard, **Git Settings**: connect GitLab with the project ID and a project access token (role Maintainer, scopes `api` and `read_api`), branch `main`.
+2. In GitLab, **Settings > Webhooks**: add `https://leaves.mintlify.com/gitlab-webhook` with the dashboard's webhook token as **Secret token**, and tick **Push events** (deploys `main`) and **Merge request events** (Mintlify previews).
+3. Uninstall the Mintlify GitHub App from the GitHub repository.
 
 ### Merging the docs with their code
 
