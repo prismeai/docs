@@ -8,12 +8,12 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == "main"
     # merge-linked-docs: pipeline schedules, "Run pipeline", and the trigger called by the code repositories
-    - if: $CI_COMMIT_BRANCH == "dev" && $CI_PIPELINE_SOURCE =~ /^(schedule|web|trigger|api)$/
+    - if: $CI_COMMIT_BRANCH == "dev" && $CI_PIPELINE_SOURCE =~ /^(push|schedule|web|trigger|api)$/
 
 stages:
   - check
   - merge
-  - preview
+  - deploy
 
 default:
   image: node:22-alpine
@@ -60,24 +60,36 @@ merge-linked-docs:
 # Our plan has one Pages site per project: each run replaces the previous preview.
 pages:
   extends: .mint
-  stage: preview
-  needs: []
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      when: manual
-  allow_failure: true
-  interruptible: false
-  resource_group: pages
-  environment:
-    name: preview
-    url: $CI_PAGES_URL
+  stage: deploy
   script:
     # static export served under the path of the Pages URL, if any
     - base_path=$(echo "$CI_PAGES_URL" | sed -E 's#^https?://[^/]+##')
     - mint export --output preview.zip ${base_path:+--base-path "$base_path"}
     - unzip -q preview.zip -d public
     - rm preview.zip
+  pages:
+    publish: public
+    path_prefix: $PAGES_PREFIX
+    expire_in: $EXPIRE_IN
   artifacts:
     paths:
       - public
     expire_in: 1 day
+  environment:
+    name: $ENVIRONMENT_NAME
+    url: $CI_PAGES_URL
+  resource_group: $ENVIRONMENT_NAME
+  interruptible: true
+  rules:
+    # Auto on dev with default PAGES_PREFIX (empty)
+    - if: $CI_COMMIT_BRANCH == "dev" && $CI_PIPELINE_SOURCE == "push"
+      variables:
+        ENVIRONMENT_NAME: integration
+    # Manual on MRs with prefix CI_COMMIT_REF_SLUG
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_COMMIT_BRANCH != "dev"
+      when: manual
+      allow_failure: true
+      variables:
+        PAGES_PREFIX: $CI_COMMIT_REF_SLUG # Prefix with CI_COMMIT_REF_SLUG for other branches
+        EXPIRE_IN: 1 day # Pages expire in 4 hours for other branches
+        ENVIRONMENT_NAME: review/$CI_COMMIT_REF_SLUG
