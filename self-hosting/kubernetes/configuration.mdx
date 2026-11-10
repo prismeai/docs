@@ -334,6 +334,52 @@ A client authenticates with its access token, in the `Authorization` header or i
 | `VOICE_IDLE_MS`<br/>Helm: `prismeai-runtime.env` | `120000` (2 min) | A session where the user has not spoken for this long, with no answer playing, is closed. An open microphone streams silence, which the transcription provider bills all the same. |
 | `VOICE_DRAIN_MS`<br/>Helm: `prismeai-runtime.env` | `20000` | When a runtime pod stops, the voice turns still running have this long to finish, so that their answers are stored. Keep it under the termination grace period of the pod (the chart sets none, so 30 seconds, the Kubernetes default). |
 
+### Configure the speech providers
+
+Voice sessions only work with Azure for now. In the LLM Gateway workspace configuration:
+
+- **Live transcription** needs a transcription model deployed on an Azure OpenAI resource declared in `providers.azure_openai.resources`, with realtime transcription (`/openai/v1/realtime?intent=transcription`). A model on another provider refuses the session with `UNSUPPORTED_PROVIDER`; a deployment without realtime transcription fails when the session opens.
+- **Speech synthesis** goes to Azure AI Speech on the same resource (an AI Services resource), with the same key.
+
+```yaml
+# LLM Gateway workspace, index.yml > config.value
+providers:
+  azure_openai:
+    resources:
+      - resource: my-ai-services        # <resource>.openai.azure.com and <resource>.cognitiveservices.azure.com
+        api_key: '{{secret.azure_key}}'
+        deployments: [my-transcribe]     # deployment names serving realtime transcription
+model_aliases:
+  my-transcribe-model: my-transcribe     # catalog id -> deployment, when they differ
+voice:
+  stt_model: my-transcribe-model         # transcription model of voice sessions
+  tts_voice: en-US-AvaNeural             # Azure voice (default fr-FR-DeniseNeural)
+  # tts_region: westeurope               # use the regional speech endpoint instead of the resource's own
+  turn_detection:
+    silence_duration_ms: 500             # silence that ends a turn, 200 to 2000
+  noise_reduction: none                  # none (default), near_field or far_field
+  filler:
+    enabled: true                        # short expressions while the agent works
+```
+
+| Key under `voice` | Default | Description |
+|-----|---------|-------------|
+| `stt_model` | `az-gpt-transcribe` | Catalog id of the transcription model. Set it: the default may not exist on your platform. An organization's default transcription model (AI Governance) replaces it. |
+| `tts_voice` | `fr-FR-DeniseNeural` | Azure voice of the answers. |
+| `tts_region` | - | Sends synthesis to `<region>.tts.speech.microsoft.com` instead of `<resource>.cognitiveservices.azure.com`. |
+| `turn_detection.silence_duration_ms` | `500` | Silence, in milliseconds, that ends the user's turn (200 to 2000). |
+| `noise_reduction` | `none` | Noise reduction of the transcription provider. `near_field` can clip the start of words caught by a distant microphone; browsers and phones already reduce noise. |
+| `filler.enabled`, `filler.phrases.<language>.start` / `.waiting` | on, built-in phrases | Short expressions said while the agent works. |
+
+Each user may also ask for a speech rate when opening a session (`rate`, 0.5 to 2), and an organization can turn voice off in AI Governance (**Allow voice conversations**).
+
+| Session refused with | Cause |
+|-----|-----|
+| `UNSUPPORTED_PROVIDER` | The transcription model is not deployed on a declared Azure OpenAI resource. |
+| `VOICE_DISABLED` | The organization turned voice off. |
+| `FORBIDDEN` | No signed-in user, or no **Use Audio Transcriptions** permission. |
+| `QUOTA_EXCEEDED` | A voice quota of the user is reached (see below). |
+
 ### Voice quotas
 
 The LLM Gateway, not the runtime, sets the quotas of each user, whatever their organization. They live in its workspace configuration, under `config.value.voice.quotas.per_user`:
@@ -358,7 +404,7 @@ config:
 
 A missing or `0` value falls back to its default. Both windows start with the first use and are fixed, not sliding. When a session opens, it reserves the rest of the daily time, up to `session_minutes`. The runtime closes the session once that reservation is used, and gives back what the session did not use when it ends. A session refused for its quota closes with `QUOTA_EXCEEDED`, and the message tells the user when to try again.
 
-To deploy the keys, edit `index.yml` and run a platform pull, or change them live with `PATCH /v2/workspaces/{workspaceId}/config`, as described in [Model governance](/products/ai-governance/model-governance). That endpoint replaces the whole `value` object: send the complete configuration.
+To deploy the keys, edit `index.yml` and run a platform pull, or change them live with `PATCH /v2/workspaces/{workspaceId}/config`, as described in **Deploying them** under **Requiring identity headers** in [Model governance](/products/ai-governance/model-governance) (a pull does not rewrite the configuration when `index` is excluded). That endpoint replaces the whole `value` object: send the complete configuration, providers included, or you wipe the gateway's configuration.
 
 ---
 
