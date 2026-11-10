@@ -20,9 +20,9 @@ The two modes are exclusive: in Logstash mode, `prismeai-events` no longer write
 - Events are pushed by batch (`EVENTS_BUFFER_FLUSH_AT` / `EVENTS_BUFFER_FLUSH_EVERY`, as in direct mode) as a JSON array to the Logstash [http input](https://www.elastic.co/guide/en/logstash/current/plugins-inputs-http.html).
 - Each event is the exact Prisme.ai JSON document stored today, after the configured preprocessing rules (redaction), with one extra field, `prismeai_index`, giving the target data stream (one per workspace).
 - The provided pipelines write each event to that data stream with the event id as document id, exactly as the direct mode does. An event pushed twice (e.g. retried after a timeout) is therefore written once, unless the data stream rolled over to a new backing index in between.
-- When Logstash is unreachable, times out or answers `408`, `429`, `502`, `503` or `504`, the batch is retried with an exponential backoff (from 1.5s, ×1.5, capped at 30s) until Logstash accepts it, however long the outage lasts.
+- When Logstash is unreachable, times out or answers `401`, `403`, `408`, `429` or a `5xx` status, the batch is retried with an exponential backoff (from 1.5s, ×1.5, capped at 30s) until Logstash accepts it, however long the outage lasts, or until wrong `EVENTS_STORAGE_LOGSTASH_USER` / `EVENTS_STORAGE_LOGSTASH_PASSWORD` are fixed.
 - Meanwhile, the platform keeps working and new events wait in `prismeai-events` memory, up to `EVENTS_BUFFER_MAX_PENDING` events (50 000 by default): beyond, events are dropped, logged and counted by the `events_persistence_dropped_total` metric. Size this limit according to your pods' memory and average event size, keeping room for the events received while a push hangs (up to `EVENTS_STORAGE_LOGSTASH_TIMEOUT`). The `events_persistence_queue_total` metric gives the current number of waiting events. Being in memory, waiting events are lost if the `prismeai-events` pod restarts.
-- Any other error status (`400`, `401`, `413` ...) is logged and the whole batch (up to `EVENTS_BUFFER_HIGH_WATERMARK` events, 800 by default) is dropped without retry. Wrong `EVENTS_STORAGE_LOGSTASH_USER` / `EVENTS_STORAGE_LOGSTASH_PASSWORD` therefore lose every event until fixed.
+- Any other error status (`400`, `413` ...) is logged, and the whole batch (up to `EVENTS_BUFFER_HIGH_WATERMARK` events, 800 by default) is dropped without retry and counted by `events_persistence_dropped_total`. A proxy between `prismeai-events` and Logstash that limits the request size (1 MB by default with NGINX Ingress) and answers `413` therefore loses every event.
 - The `prismeai-events` readiness probe checks Elasticsearch/OpenSearch, not Logstash: monitor Logstash itself, and alert on the `events_persistence_requests_failed_total` metric as soon as you enable this mode.
 
 ## Configure prismeai-events
@@ -30,7 +30,7 @@ The two modes are exclusive: in Logstash mode, `prismeai-events` no longer write
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `EVENTS_STORAGE_WRITE_MODE`<br/>Helm: `prismeai-events.env` | `direct` | `direct` writes events into Elasticsearch/OpenSearch, `logstash` pushes them to Logstash. |
-| `EVENTS_STORAGE_LOGSTASH_URL`<br/>Helm: `prismeai-events.env` | - | URL of the Logstash http input, e.g. `http://logstash:8080`. Required in `logstash` mode: `prismeai-events` refuses to start with an explicit configuration error if it is missing, invalid, or contains credentials (use the variables below). |
+| `EVENTS_STORAGE_LOGSTASH_URL`<br/>Helm: `prismeai-events.env` | - | URL of the Logstash http input, e.g. `http://logstash:8080`. Required in `logstash` mode: `prismeai-events` refuses to start with an explicit configuration error if it is missing, invalid, or contains credentials (use the variables below). With `https` and a private CA, give it to `prismeai-events` with `NODE_EXTRA_CA_CERTS`. |
 | `EVENTS_STORAGE_LOGSTASH_USER`<br/>`EVENTS_STORAGE_LOGSTASH_PASSWORD` | - | Basic auth credentials, if enabled on the http input. |
 | `EVENTS_STORAGE_LOGSTASH_TIMEOUT` | `10000` ms | Timeout of each push. |
 | `EVENTS_BUFFER_MAX_PENDING` | `50000` | Maximum number of events waiting to be persisted. Beyond, events are dropped. Also applies to the direct mode. |
@@ -44,7 +44,7 @@ prismeai-events:
 
 ## Configure Logstash
 
-Prisme.ai provides one pipeline per backend, identical except for their output: they require **Logstash 8.x or later**. Enable the [persistent queue](https://www.elastic.co/guide/en/logstash/current/persistent-queues.html) (`queue.type: persisted`) so that events received by Logstash survive a restart.
+Prisme.ai provides one pipeline per backend, identical except for their output: they require **Logstash 8.x or later**. Enable the [persistent queue](https://www.elastic.co/guide/en/logstash/current/persistent-queues.html) (`queue.type: persisted`) so that events received by Logstash survive a restart: with several Logstash instances, each one has its own queue. Also enable the [dead letter queue](https://www.elastic.co/docs/reference/logstash/dead-letter-queues): otherwise, documents rejected by Elasticsearch/OpenSearch (e.g. on a mapping conflict) only show up in Logstash logs.
 
 <Tabs>
   <Tab title="Elasticsearch">
@@ -216,7 +216,7 @@ To send events to other tools without altering what is written to Elasticsearch/
   Your pipeline can stop the writes to Elasticsearch/OpenSearch. While your tool is down or slow, the copies pile up in your pipeline's queue. Once that queue is full, Logstash also blocks the Prisme.ai pipeline ([a blocked downstream pipeline blocks the sending pipeline](https://www.elastic.co/guide/en/logstash/current/pipeline-to-pipeline.html)): nothing is written to Elasticsearch/OpenSearch anymore, Logstash rejects or stops answering the pushes, and `prismeai-events` keeps up to `EVENTS_BUFFER_MAX_PENDING` events in memory before dropping events, which are then missing from the platform Activity and usage too. Size `queue.max_bytes` for the longest outage of your tool, and monitor that queue.
 </Warning>
 
-Each event has the fields shown in the workspace [Activity](/products/ai-builder/activity#known-filter-fields): `id`, `type`, `source` (`workspaceId`, `userId`, `correlationId`, `appSlug` ...), `payload`, `createdAt`, plus `@timestamp` (equal to `createdAt`). The target data stream is available as `[@metadata][index]`.
+Each event has the fields shown in the workspace [Activity](/products/ai-builder/activity#known-filter-fields): `id`, `type`, `source` (`workspaceId`, `userId`, `correlationId`, `appSlug` ...), `payload`, `createdAt`, plus `@timestamp` (equal to `createdAt`). The target data stream is available as `[@metadata][index]`. An event pushed twice reaches your outputs twice: deduplicate on `id` if your tool needs it.
 
 ## Try it locally
 
