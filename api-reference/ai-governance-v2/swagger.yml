@@ -5,7 +5,8 @@ info:
   description: |
     Public REST API for the Prisme.ai AI Governance workspace -
     announcements, legal documents, notifications, observability
-    dashboards, audit logs, and active-org listing.
+    dashboards, audit logs, active-org listing, and the file upload
+    policies (`client` hooks) of the platform and organizations.
   contact:
     name: Prisme.ai
     url: https://prisme.ai
@@ -30,6 +31,13 @@ tags:
     description: Cross-workspace and per-workspace observability dashboards, traces, and feeds.
   - name: Orgs
     description: Organization listing and audit logs.
+  - name: Hooks
+    description: |
+      File policies (`client` hooks on `before_upload`) that the browser
+      applies before uploads from the chat, Knowledge, the Builder and CSV
+      imports, at the platform and organization levels. Only `client` targets go through this API; server-side
+      (`http` / `workspace`) hooks stay in each product's configuration and,
+      for an organization, in its settings written by the org owner.
 paths:
   /v1/announcements:
     get:
@@ -284,6 +292,43 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+
+  /v1/hooks/client:
+    get:
+      tags: [Hooks]
+      operationId: getClientHooks
+      summary: Platform file policies for the browser upload gate
+      description: |
+        Returns the platform-level `client` hooks the browser applies before
+        an upload: enabled ones (or `immutable`, which are always applied),
+        listening to `before_upload`, with a non-empty `policy`, reduced to
+        the fields the upload gate reads. Open to any signed-in session.
+        Organization hooks reach the browser with the user's session. An
+        anonymous session is served only within an organization that enables
+        anonymous access.
+
+        The browser treats a `404` as "no platform policy". On a server or
+        network error, a timeout or a malformed answer, it reuses the answer
+        it loaded in the last 15 minutes; otherwise, and on any other `4xx`,
+        it blocks uploads (fail closed).
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Platform client hooks, possibly empty.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksList' }
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '403':
+          description: '`ANONYMOUS_NOT_ALLOWED` - an anonymous session outside an organization that enables anonymous access.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
 
   /v1/legal/{type}:
     parameters:
@@ -1267,6 +1312,235 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
 
+  /v1/orgs/{orgSlug}/hooks:
+    parameters:
+      - in: path
+        name: orgSlug
+        required: true
+        schema: { type: string, maxLength: 64, pattern: '^[a-zA-Z0-9_-]+$' }
+        description: Organization slug. Must be the organization of the caller's session.
+    get:
+      tags: [Hooks]
+      operationId: getOrgClientHooks
+      summary: List the organization's client hooks
+      description: |
+        Returns the `client` hooks of `org.settings.hooks`, read from the core
+        at each call. Other org hooks (`http` / `workspace`) are not returned,
+        so a GET then PUT round-trips.
+
+        Requires `ai-governance-v2:hooks:read` in the caller's org role (the
+        Admin and Owner roles have it).
+      responses:
+        '200':
+          description: The organization's client hooks.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksList' }
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '403':
+          description: '`FORBIDDEN` - missing permission, or the path organization is not the session organization.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '405':
+          description: '`METHOD_NOT_ALLOWED` - use GET or PUT.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '502':
+          description: '`ORG_READ_FAILED` - the organization could not be read from the core.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+    put:
+      tags: [Hooks]
+      operationId: replaceOrgClientHooks
+      summary: Replace the organization's client hooks
+      description: |
+        Replaces the `client` hooks of `org.settings.hooks` after validation
+        by Agent Factory. The org's `http` / `workspace` hooks are kept as
+        they are; a body hook reusing one of their ids is refused
+        (`HOOK_ID_CONFLICT`). Send `[]` to remove every org client hook.
+
+        The whole `settings` object is rewritten through the core with the
+        workspace's platform token: the core audit (`OrgUpdated.updatedBy`)
+        names that token's user, and the real author is only in the
+        `hooks.updated` event (`updated_by`).
+
+        Requires `ai-governance-v2:hooks:write` in the caller's org role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HooksPutInput' }
+            example:
+              hooks:
+                - id: classification-gate
+                  display_name: Classification allow-list
+                  immutable: true
+                  events: [before_upload]
+                  target:
+                    type: client
+                    applies_to:
+                      - application/pdf
+                      - application/vnd.openxmlformats-officedocument.*
+                      - application/msword
+                      - application/vnd.ms-excel
+                      - application/vnd.ms-powerpoint
+                      - application/vnd.ms-outlook
+                    mip_tenant_id: 00000000-0000-0000-0000-000000000000
+                    on_unreadable: deny
+                    policy:
+                      - property: 'mip:label:id'
+                        operator: in
+                        allowed: [11111111-1111-1111-1111-111111111111]
+                        on_fail: deny
+                        message: Classification level not allowed.
+      responses:
+        '200':
+          description: Saved. Returns the client hooks sent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksList' }
+        '400':
+          description: |
+            `VALIDATION_ERROR` (`hooks` missing, or refused by the validator),
+            `TARGET_NOT_SUPPORTED` (a non-`client` target) or
+            `HOOK_ID_CONFLICT` (id of an org `http` / `workspace` hook).
+            A `hooks` that is not an array is refused by the runtime before
+            the automation runs, with a `{error: InvalidArgumentsError,
+            message, details}` body (no `code`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+              example:
+                valid: false
+                status: 400
+                code: TARGET_NOT_SUPPORTED
+                error: The Governance hooks API accepts client targets only.
+                hook_id: dlp-scan
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '403':
+          description: '`FORBIDDEN` - missing permission, or the path organization is not the session organization.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '405':
+          description: '`METHOD_NOT_ALLOWED` - use GET or PUT.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '502':
+          description: '`ORG_READ_FAILED` or `ORG_UPDATE_FAILED` - the core did not read or save the organization. Nothing is saved on a read failure.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '503':
+          description: '`HOOK_VALIDATION_UNAVAILABLE` - the validator failed; nothing was saved.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+
+  /v1/admin/hooks:
+    get:
+      tags: [Hooks]
+      operationId: adminGetPlatformHooks
+      summary: List the platform hooks
+      description: |
+        Returns the stored platform hooks as they were saved, disabled ones
+        included. Platform administrator session only (`platformRole`
+        `superadmin` or `root`).
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: The platform hooks, possibly empty.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksList' }
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '403':
+          description: '`FORBIDDEN` - the caller is not a platform administrator.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '405':
+          description: '`METHOD_NOT_ALLOWED` - use GET or PUT.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+    put:
+      tags: [Hooks]
+      operationId: adminReplacePlatformHooks
+      summary: Replace the platform hooks
+      description: |
+        Replaces the whole platform list after validation by Agent Factory.
+        Only `client` targets are accepted: platform `http` / `workspace`
+        hooks are read by each product from its own configuration, so one
+        stored here would never run. Send `[]` to remove every platform hook.
+        Emits `hooks.updated` (scope, author, ids). Platform administrator
+        session only.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HooksPutInput' }
+      responses:
+        '200':
+          description: Saved. Returns the hooks sent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksList' }
+        '400':
+          description: |
+            `VALIDATION_ERROR` (`hooks` missing, or refused by the validator)
+            or `TARGET_NOT_SUPPORTED` (a non-`client` target). A `hooks` that
+            is not an array is refused by the runtime before the automation
+            runs, with a `{error: InvalidArgumentsError, message, details}`
+            body (no `code`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '403':
+          description: '`FORBIDDEN` - the caller is not a platform administrator.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '405':
+          description: '`METHOD_NOT_ALLOWED` - use GET or PUT.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '502':
+          description: '`PLATFORM_HOOKS_SAVE_FAILED` - the hooks could not be stored.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '503':
+          description: '`HOOK_VALIDATION_UNAVAILABLE` - the validator failed; nothing was saved.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+
 components:
   securitySchemes:
     BearerAuth:
@@ -2097,3 +2371,122 @@ components:
         logs:
           type: array
           items: { $ref: '#/components/schemas/AuditLogEntry' }
+
+    # ──────────────────────────────────────────────────────────────────
+    # Hooks
+    # ──────────────────────────────────────────────────────────────────
+    HooksList:
+      type: object
+      required: [hooks]
+      properties:
+        hooks:
+          type: array
+          items: { $ref: '#/components/schemas/ClientHook' }
+
+    HooksPutInput:
+      type: object
+      required: [hooks]
+      properties:
+        hooks:
+          type: array
+          maxItems: 10
+          description: The whole list; `[]` removes every hook of this level.
+          items: { $ref: '#/components/schemas/ClientHook' }
+
+    ClientHook:
+      type: object
+      required: [id, events, target]
+      properties:
+        id:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{1,64}$'
+          description: Unique in the list.
+        display_name:
+          type: string
+          maxLength: 256
+        events:
+          type: array
+          description: Exactly `[before_upload]`.
+          items: { type: string, enum: [before_upload] }
+        enabled:
+          type: boolean
+          default: true
+        immutable:
+          type: boolean
+          description: Locks this id against lower levels; a locked hook is applied even when `enabled` is false.
+        target: { $ref: '#/components/schemas/ClientHookTarget' }
+
+    ClientHookTarget:
+      type: object
+      required: [type, policy]
+      properties:
+        type:
+          type: string
+          enum: [client]
+        policy:
+          type: array
+          minItems: 1
+          maxItems: 32
+          description: Rules, all of which must pass.
+          items: { $ref: '#/components/schemas/ClientPolicyRule' }
+        applies_to:
+          type: array
+          maxItems: 32
+          description: MIME types the hook evaluates, without whitespace, `*` only as the last character (wildcard). Absent or `[]` = every file. A file in an OLE container (legacy or encrypted Office, `.msg`) also matches any pattern naming a `.doc`, `.xls`, `.ppt`, `.msg`, `.docx`, `.xlsx` or `.pptx` type.
+          items: { type: string, minLength: 1, maxLength: 128 }
+        mip_tenant_id:
+          type: string
+          pattern: '^$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          description: GUID. Only the active label of this tenant feeds `mip:label:*`. Absent or `""` = the first active label.
+        on_unreadable:
+          type: string
+          enum: [allow, deny]
+          default: deny
+          description: A file the browser cannot open (Purview-encrypted Office, OLE) when a rule reads a property outside `file.*` - refuse it or skip this hook. A policy on `file.*` properties only is evaluated as usual.
+
+    ClientPolicyRule:
+      type: object
+      required: [property, operator, on_fail]
+      properties:
+        property:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Metadata key, e.g. `mip:label:id`, `file.readable`.
+        operator:
+          type: string
+          enum: [in, not_in, equals, exists, matches]
+        allowed:
+          type: array
+          maxItems: 256
+          description: Values for `in`, `not_in`, `equals` and `matches`; at most 65536 characters once serialized as JSON.
+          items: { type: string }
+        on_fail:
+          type: string
+          enum: [allow, deny]
+        message:
+          type: string
+          maxLength: 1024
+          description: Shown to the user when the rule refuses a file.
+
+    HooksError:
+      type: object
+      description: Error body of the Hooks routes. Validation answers may carry extra context from the validator.
+      required: [error, code]
+      additionalProperties: true
+      properties:
+        error:
+          type: string
+          description: Human-readable message.
+        code:
+          type: string
+          description: Stable code - UNAUTHORIZED, FORBIDDEN, METHOD_NOT_ALLOWED, VALIDATION_ERROR, TARGET_NOT_SUPPORTED, HOOK_ID_CONFLICT, ANONYMOUS_NOT_ALLOWED, ORG_READ_FAILED, ORG_UPDATE_FAILED, PLATFORM_HOOKS_SAVE_FAILED, HOOK_VALIDATION_UNAVAILABLE.
+        status:
+          type: integer
+          description: HTTP status, repeated in some bodies.
+        valid:
+          type: boolean
+          description: '`false` on a validation answer.'
+        hook_id:
+          type: string
+          description: Hook the error is about, when known.
