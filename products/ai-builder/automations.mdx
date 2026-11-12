@@ -1302,6 +1302,7 @@ Calls an HTTP endpoint.
 | `stream` | object | - | Emit each SSE chunk as an event instead of buffering. See the Fetch accordion above. |
 | `emitErrors` | boolean | `true` | When `true`, an HTTP error (4xx, 5xx) or a network failure emits a `runtime.fetch.failed` event. The run continues either way: the error is returned in `output`. |
 | `timeout` | number (ms) | `FETCH_HEADERS_TIMEOUT` / `FETCH_BODY_TIMEOUT` (300000) | Inactivity bound, applied both while waiting for the response headers and between two body chunks. It is not a total duration cap: a response that keeps sending is never interrupted, so a long LLM completion is left intact. |
+| `maxRetries` | integer | `FETCH_MAX_RETRIES` (4) | Maximum number of automatic retries for this call. `0` sends the request once. A value above the platform's `FETCH_MAX_RETRIES` is lowered to it. See [Sending a request only once](#sending-a-request-only-once). |
 | `redirect` | `follow` \| `manual` \| `error` | `follow` | `follow` follows redirects transparently. `manual` returns the 3xx response itself, not as an error, so the automation can check its `location` header before following it. `error` fails the fetch with `UnexpectedRedirect`. See [Redirects and response size](#redirects-and-response-size). |
 | `maxResponseSize` | number (bytes, ≥ 1) | - | Maximum size of the response body, counted after decompression. Reading stops as soon as the limit is crossed and the fetch fails with `ResponseTooLarge`. A streamed response is refused with `StreamResponseRefused`. Cannot be combined with `stream`. See [Redirects and response size](#redirects-and-response-size). |
 | `output` | string | - | Variable name receiving the response. |
@@ -1313,10 +1314,10 @@ Calls an HTTP endpoint.
 | Success (2xx) | The body, decoded from its content-type: JSON is parsed, text stays text, files, images and audio are binary. With `outputMode: detailed_response`: `{ body, headers, status }`. |
 | HTTP error (4xx, 5xx) | The error body, read as JSON when it looks like JSON, never base64-encoded. Add `outputMode: detailed_response` to get its `status` too. |
 | Redirect (3xx) with `redirect: manual` | Like a success, the body being read leniently like an error body. Use `outputMode: detailed_response` to get its `status` and `headers.location`. A body above `maxResponseSize` is dropped, the redirect is still returned. |
-| Network failure, or a 429, 502 or 503 (by default) still failing after the automatic retries | `{ error, response }`, whatever the `outputMode`. |
+| Network failure, or a 429, 502 or 503 (by default) still failing after the automatic retries, or at the first attempt with `maxRetries: 0` | `{ error, response }`, whatever the `outputMode`. |
 | Redirect with `redirect: error`, body above `maxResponseSize`, or streamed response with `maxResponseSize` | `{ error, response }`, whatever the `outputMode`, with `error.error` set to `UnexpectedRedirect`, `ResponseTooLarge` or `StreamResponseRefused`. For `ResponseTooLarge` and `StreamResponseRefused`, `response` keeps the `status` and `headers`, without the body. |
 
-**Raises:** only when the instruction is invalid (empty or malformed URL, forbidden host, unknown `redirect` mode, `maxResponseSize` that is not a number of at least 1, or `maxResponseSize` combined with `stream`), or when a successful JSON response is not valid JSON. **Often chained with:** `set`, `conditions`, `repeat` (for streams).
+**Raises:** only when the instruction is invalid (empty or malformed URL, forbidden host, unknown `redirect` mode, `maxRetries` that is not a whole number of 0 or more, `maxResponseSize` that is not a number of at least 1, or `maxResponseSize` combined with `stream`), or when a successful JSON response is not valid JSON. **Often chained with:** `set`, `conditions`, `repeat` (for streams).
 
 <Note>
 **Bounding a server that never answers.** Without `timeout`, a host that accepts the connection and then stays silent holds the automation for the underlying 300s default: the tool stays "running", the task stays in the working status and no error is raised. Set `timeout` on calls to endpoints you do not control, such as remote MCP servers, so a silent peer fails fast instead of freezing the run. Self-hosters can change the platform-wide defaults with `FETCH_HEADERS_TIMEOUT` and `FETCH_BODY_TIMEOUT`, see [Environment Variables](/self-hosting/kubernetes/environment-variables).
@@ -1356,6 +1357,23 @@ Each hop is a new `fetch`, so it goes through the forbidden hosts check, the rat
 <Note>
 **When the execution is cancelled**, `fetch` does not raise: it returns `{ aborted: true, error }`, and a streamed response ends with a frame carrying the same fields after everything received so far. See [Cancelling an execution](#cancelling-an-execution).
 </Note>
+
+#### Sending a request only once
+
+By default, `fetch` sends a request again by itself, POST included and with the same body, when the response is a `429`, `502` or `503`, or when the connection fails with `ECONNRESET`, `UND_ERR_SOCKET`, `EPIPE`, `EHOSTUNREACH` or `ENETUNREACH`. With the platform defaults, it makes up to 4 more attempts and waits 1, 2, 4, then 8 seconds before them, unless the error body sets `details.retryAfter`. A request that reaches its `timeout` is not retried.
+
+Set `maxRetries: 0` on a request that must not reach the server twice, such as a refresh token exchange with a provider that rotates its refresh tokens: see [Renewing a rotating token once](/products/ai-builder/module-secrets#renewing-a-rotating-token-once). The request is sent once, and its response or network error is returned in `output` as it would be after the last retry: the automation now handles the passing `503` or connection cut that a retry would have absorbed. Add a `timeout` as well, since a server that never answers still holds the request for 300 seconds by default. A lower value, such as `maxRetries: 1`, keeps the first retries and their delays.
+
+```yaml
+- fetch:
+    url: https://auth.example.com/oauth/token
+    method: POST
+    timeout: 5000
+    maxRetries: 0
+    output: exchange
+```
+
+`maxRetries` can only lower the platform's limit. Self-hosters set the defaults with `FETCH_MAX_RETRIES`, `FETCH_RETRY_STATUS` and `FETCH_RETRY_CODES`, see [Environment Variables](/self-hosting/kubernetes/environment-variables).
 
 ### `wait`
 
