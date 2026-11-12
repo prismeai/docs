@@ -114,9 +114,9 @@ Add an `auth` block to the capability so the platform handles connect / disconne
 | Field | Description |
 |---|---|
 | `auth.type` | `oauth` or `json` |
-| `auth.status_url` | Endpoint hit per turn to check if the current user is connected. Must return `{ connected: boolean }`. |
+| `auth.status_url` | Endpoint hit per turn to check if the current user is connected. Must return `{ connected: boolean }`. Return `perUser: false` as well when the credential is shared by every user (see [Reporting an expired sign-in](#reporting-an-expired-sign-in-from-a-tool)). |
 | `auth.connect_url` | Where Chat sends the user to log in. OAuth → provider's authorize URL. JSON → a Prisme.ai page that captures the credential. |
-| `auth.disconnect_url` | Where the user is sent to revoke (deletes the per-user credential). |
+| `auth.disconnect_url` | Where the user is sent to revoke (deletes the per-user credential). Agent Factory also calls it from the server when a tool reports an expired sign-in. |
 
 The capability hosts these three endpoints itself (typically as a Builder workspace alongside the MCP server). The platform never stores the credential in agent-factory or in the agent, only inside the capability's own workspace.
 
@@ -244,6 +244,47 @@ output:
 ```
 
 Reference: full SharePoint MCP implementation in the `sharepoint-mcp` workspace template.
+
+The disconnect endpoint must also work when the platform calls it without a browser: Agent Factory sends a `GET` with the current user's identity when a tool reports an expired sign-in. It must delete only the current user's credential, succeed when there is nothing to delete, and answer with a `2xx` or `3xx` status. A redirect page meant for a popup is fine.
+
+### Reporting an expired sign-in from a tool
+
+When a tool call fails because the user's credential is no longer valid, and only a new sign-in can fix it, return an MCP error result with the `AUTH_EXPIRED` code in `structuredContent`:
+
+```json
+{
+  "isError": true,
+  "structuredContent": { "code": "AUTH_EXPIRED" },
+  "content": [
+    { "type": "text", "text": "The sign-in has expired." }
+  ]
+}
+```
+
+On this signal, Agent Factory takes the tool's answer over what `status_url` said before the call:
+
+1. It calls `auth.disconnect_url` for the current user, so that `status_url` answers `connected: false`.
+2. It pauses the turn and shows the user the capability's connect card with a **Connect** button. Several calls to the same capability in one turn show a single card.
+3. Once the user has reconnected, it runs the failed calls again, once, and the agent goes on with their results.
+
+The model never reads the text of an `AUTH_EXPIRED` result: it is told that the user must reconnect and that a card is shown. If a call answers `AUTH_EXPIRED` again after the reconnection, no new card is shown and the agent tells the user the connection could not be restored.
+
+Outside the chat (A2A, the REST API, scheduled runs, an agent called by another agent), nobody can see a card. Agent Factory then leaves the connection as it is, shows no card, and the agent tells the user to reconnect from a conversation in the chat.
+
+Follow these rules when you return the code:
+
+| Rule | Why |
+|---|---|
+| Return `AUTH_EXPIRED` only when nothing was executed at the provider. | The call is run again after the reconnection, so a partial write would be repeated. |
+| Do not return it for a temporary failure (rate limit, provider outage, a token refresh that can be retried) or for a permission refusal. | A new sign-in fixes neither, and the user would be asked to reconnect for nothing. Return a plain `isError` result with a message instead. |
+| Return `perUser: false` from `status_url` when the credential is shared by every user. | No card is shown and `disconnect_url` is never called: the agent tells the user that an administrator has to renew the connection. |
+
+The connect card is always the one of the capability that served the call: a `catalog_id` returned by the tool is ignored.
+
+Agent Factory reads two other forms the same way:
+
+- **Remote MCP servers**: an HTTP `401` response carrying a `WWW-Authenticate` header, the MCP authorization signal. A capability hosted on the platform itself does not use this form: its `401` means the platform refused the call, so Agent Factory does not read it as an expired sign-in. Return the structured code instead.
+- **Transition**: an `isError` result whose first text block starts with `AUTH_EXPIRED`. This form is accepted while connectors move to `structuredContent`; prefer the structured code in new capabilities.
 
 ## Where credentials live
 
