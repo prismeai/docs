@@ -404,6 +404,7 @@ From inside the `events` container, the same routes are served under `/sys/mappi
 | `workspaceId` | required | Workspace to reconcile |
 | `dryRun` | `true` | `false` to apply the changes |
 | `reindex` | `false` | `true` to reindex past events of the schema types |
+| `requestsPerSecond` | unlimited | Throttles the reindexing, in documents per second |
 
 The response gives:
 
@@ -411,7 +412,7 @@ The response gives:
 - `writeIndexConflicts`: the fields the write index already maps with another type. Elasticsearch / Opensearch cannot change a field type in place;
 - `olderIndicesConflicts`: the same on older indices, for information only. They keep their mapping until their retention ends, and are reported again on every call;
 - `rolloverNeeded`: `true` when the write index cannot get every expected field in place, because it maps one with another type or because a conflicting field is left out for every index. The data stream is then rolled over (`rolledOver: true`), so that new events get the expected mapping;
-- `reindex.task`: the reindexing task, an in-place `_update_by_query` limited to the event types of the schema. A task already running on the same data stream is returned (`alreadyRunning`) instead of starting another one. `writeBlocked` lists the indices whose write block, set by the ILM force merge, was lifted for it;
+- `reindex.task`: the reindexing task, an in-place `_update_by_query` of the events of the schema types where one of the schema fields is not indexed yet. Events indexed since the mapping update are left out, so a rerun only rewrites what is left. A task already running on the same data stream is returned (`alreadyRunning`) instead of starting another one. `writeBlocked` lists the indices whose write block, set by the ILM force merge, was lifted for it;
 - `status`: `skipped` with `reason: NoEventSchema` for a workspace without event schema. An unknown workspace answers 404.
 
 Follow the reindexing tasks:
@@ -420,6 +421,16 @@ Follow the reindexing tasks:
 curl -H "Authorization: Bearer $SUPERADMIN_TOKEN" "https://api.<your-domain>/sys/events/mappings/tasks?workspaceId=<workspaceId>"
 curl -H "Authorization: Bearer $SUPERADMIN_TOKEN" "https://api.<your-domain>/sys/events/mappings/tasks/<taskId>"
 ```
+
+When the task completes, check its `response.failures`. An event whose value does not fit its field type stops the task there; fix or delete that event, or change the schema, then call the endpoint again with `reindex=true`.
+
+On Elasticsearch, the indices whose write block was lifted stay writable. The data stream only writes to its write index, but to set the block back once the task is completed:
+
+```bash
+curl -X PUT -H 'Content-Type: application/json' "$ES/<index>/_settings" -d '{"index.blocks.write": true}'
+```
+
+When the call also rolled the data stream over, ILM may force merge the previous write index, and block it, while the task runs. The task then reports failures on that index: call the endpoint again, it only reindexes what is left.
 
 The schemas are read from the workspaces API with the caller's token, or, without one, directly from the workspaces service with `INTERNAL_API_KEY`: `WORKSPACES_API_URL` must then be set on `prismeai-events`.
 
