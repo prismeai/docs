@@ -107,8 +107,14 @@ Configure the URLs and domains used by Prisme.ai services.
 | EVENTS_STORAGE_ES_HOST         | events  | Elasticsearch URL for events persistence                                          | http://localhost:9200 |
 | EVENTS_STORAGE_ES_USER         | events  | Elasticsearch user for events persistence                                         |                       |
 | EVENTS_STORAGE_ES_PASSWORD     | events  | Elasticsearch password for events persistence                                     |                       |
-| EVENTS_STORAGE_ES_BULK_REFRESH | events  | Enable Elastic "refresh" option when bulk inserting events (might cause overhead) | no                    |
+| EVENTS_STORAGE_ES_BULK_REFRESH | events  | Enable Elastic "refresh" option when bulk inserting events (might cause overhead). Ignored in `logstash` write mode | no                    |
 | EVENTS_STORAGE_NAMESPACE       | events  | Elasticsearch indices name prefix | `` |
+| EVENTS_STORAGE_WRITE_MODE      | events  | `direct` writes events into Elasticsearch/OpenSearch, `logstash` pushes them to Logstash (see [Push events to Logstash](/self-hosting/databases/logstash)) | direct |
+| EVENTS_STORAGE_LOGSTASH_URL    | events  | URL of the Logstash http input, required in `logstash` mode | |
+| EVENTS_STORAGE_LOGSTASH_USER   | events  | Basic auth user of the Logstash http input | |
+| EVENTS_STORAGE_LOGSTASH_PASSWORD | events | Basic auth password of the Logstash http input | |
+| EVENTS_STORAGE_LOGSTASH_TIMEOUT | events | Timeout in ms of each push to Logstash | 10000 |
+| EVENTS_BUFFER_MAX_PENDING      | events  | Maximum number of events waiting to be persisted, beyond which events are dropped | 50000 |
 
 ### Storage Configuration
 
@@ -391,15 +397,44 @@ The mobile app then drives the flow with PKCE (e.g. `ASWebAuthenticationSession(
 | ----------------------------- | -------------- | ----------------------------------- | ----------------- |
 | PORT                          | console        | Listening port number               | 3000              |
 | WEBSOCKETS_DEFAULT_TRANSPORTS | console        | Default Socket.io transport methods | websocket,polling |
+| PLATFORM_INSTANCES            | console        | JSON array of the Prisme.ai instances offered in a picker on the sign-in, sign-up and forgot-password forms. Choosing one opens the same page on that instance. See [Instance picker](#instance-picker) | Empty (no picker) |
+
+#### Instance picker
+
+When users can have their account on several Prisme.ai instances (for example one per cloud or per country), `PLATFORM_INSTANCES` lets them pick theirs on the sign-in forms. Set the same value on the console of every instance.
+
+{/* REVIEW: platform version that ships PLATFORM_INSTANCES (prisme.ai MR !1375). */}
+
+```json
+[
+  { "id": "fr", "label": { "en": "France", "fr": "France" }, "icon": "flag", "webUrl": "https://studio.fr.example.com", "apiUrl": "https://api.fr.example.com/v2", "default": true },
+  { "id": "global", "label": "Global", "icon": "globe", "webUrl": "https://studio.example.com", "apiUrl": "https://api.example.com/v2" }
+]
+```
+
+| Field     | Required | Description |
+| --------- | -------- | ----------- |
+| `id`      | Yes      | Unique identifier of the instance |
+| `label`   | Yes      | Name shown in the picker: a string, or an object keyed by language (`{ "en": "…", "fr": "…" }`) that follows the interface language, with English as fallback |
+| `icon`    | No       | Name of a [Lucide](https://lucide.dev/icons) icon, the same names as the navigation menu editor (for example `globe`, `flag`, `shield`, `server`). Defaults to `globe`, also used for an unknown name |
+| `webUrl`  | Yes      | URL of the instance's web interface. Only its origin is kept, and it must be `http` or `https` |
+| `apiUrl`  | No       | Base URL of the instance's API, ending with `/v2`. Recommended: the console recognizes its own instance as the entry whose `apiUrl` equals its `API_URL`, whatever domain it is served on |
+| `default` | No       | Instance shown when the console matches no entry |
+
+- The picker shows the console's own instance: the entry whose `apiUrl` equals the console's `API_URL`, otherwise the one whose `webUrl` has the same host and port as the page. Set `apiUrl` when the console is served on several domains (a `CONSOLE_URL` list): without it, an extra domain matches no entry. When no entry matches, the picker shows the `default` instance, otherwise the first one.
+- Choosing another instance opens the same page (sign-in, sign-up or forgot password) on its `webUrl`, in the same language. The rest of the address is dropped: a sign-in in progress or a password reset link only works on the instance that issued it.
+- The picker is hidden when the sign-in serves a client bound to this instance: the sign-in popup of the embedded chat, or a sign-in started by another OIDC client such as the mobile app. Switching would abandon that sign-in.
+- The picker is hidden when fewer than two valid entries remain. Invalid entries are ignored, and an invalid JSON value hides the picker without blocking sign-in (a warning is logged in the browser console).
+- In local development, set `VITE_PLATFORM_INSTANCES` in `services/platform/.env.local`.
 
 ### Events Service
 
 | Name                                     | Service | Description                                                                                                           | Default Value |
 | ---------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------- | ------------- |
 | PORT                                     | events  | Listening port number                                                                                                 | 3004          |
-| EVENTS_BUFFER_FLUSH_AT                   | events  | Persist events in data lake after this many events                                                                    | 128           |
-| EVENTS_BUFFER_HIGH_WATERMARK             | events  | Stop listening for new events when this many are waiting to be persisted                                              | 256           |
-| EVENTS_BUFFER_FLUSH_EVERY                | events  | Persist events every N milliseconds, even if EVENTS_BUFFER_FLUSH_AT not reached                                       | 5000          |
+| EVENTS_BUFFER_FLUSH_AT                   | events  | Persist events in data lake after this many events                                                                    | 500           |
+| EVENTS_BUFFER_HIGH_WATERMARK             | events  | Maximum number of events persisted in a single batch                                                                  | 800           |
+| EVENTS_BUFFER_FLUSH_EVERY                | events  | Persist events every N milliseconds, even if EVENTS_BUFFER_FLUSH_AT not reached                                       | 1000          |
 | EVENTS_RETENTION_DAYS                    | events  | Days events are kept in data lake before removal                                                                      | 180           |
 | EVENTS_CLEANUP_WORKSPACE_INACTIVITY_DAYS | events  | Delete workspace events if inactive for more than N days & with fewer than EVENTS_CLEANUP_WORKSPACE_MAX_EVENTS        | 15            |
 | EVENTS_CLEANUP_WORKSPACE_MAX_EVENTS      | events  | Delete workspace events if inactive for more than EVENTS_CLEANUP_WORKSPACE_INACTIVITY_DAYS & with fewer than N events | 100           |
@@ -419,7 +454,7 @@ The mobile app then drives the flow with PKCE (e.g. `ASWebAuthenticationSession(
 | WORKSPACE*CONFIG*`{{workspaceSlug}}`\_`{{variableName}}` | runtime | Variables available for specific workspaces                                                                          | None                                                     |
 | APP*CONFIG*`{{appSlug}}`\_`{{variableName}}`             | runtime | Variables available for specific apps                                                                                | None                                                     |
 | FETCH_FORBIDDEN_HOSTS                                    | runtime | Comma-separated list of forbidden hostnames in fetch instruction                                                     |                                                          |
-| FETCH_MAX_RETRIES                                        | runtime | Maximum fetch retries                                                                                                | 3                                                        |
+| FETCH_MAX_RETRIES                                        | runtime | Maximum automatic retries of a `fetch` request. Lowered per call with the `maxRetries` option, never raised           | 4                                                        |
 | FETCH_RETRY_CODES                                        | runtime | Error codes that trigger fetch retries                                                                               | ECONNRESET,UND_ERR_SOCKET,EPIPE,EHOSTUNREACH,ENETUNREACH |
 | FETCH_RETRY_STATUS                                       | runtime | Response status codes that trigger fetch retries                                                                     | 429,503,502                                              |
 | FETCH_ALLOW_H2                                           | runtime | Use HTTP/2 for `fetch` instruction calls, negotiated via ALPN with fallback to HTTP/1.1                              | undici default (HTTP/1.1)                                |
@@ -437,6 +472,14 @@ The mobile app then drives the flow with PKCE (e.g. `ASWebAuthenticationSession(
 | CONTEXT_SESSION_MAX_SIZE                                 | runtime | Maximum size in bytes of **session** context (this limit only emits error but does not throw, for now                     | 1000000                                                   |
 | CONTEXT_LOCAL_MAX_SIZE                                   | runtime | Maximum size in bytes of **local** context (this limit only emits error but does not throw, for now                     | 50000000                                                   |
 | CONTEXT_CONFIG_MAX_SIZE                                  | runtime | Maximum size in bytes of **config** context (this limit only emits error but does not throw, for now                     | 100000                                                   |
+| WS_MAX_CONNECTIONS | runtime | Open WebSocket connections on each runtime replica (`when.ws` triggers, such as voice sessions). Past it, a new connection is accepted, told why in an `error` event, and closed with `1013` (Try Again Later). A capacity fuse, not a quota. | 200 |
+| WS_MAX_CONNECTIONS_PER_WORKSPACE | runtime | Open WebSocket connections one workspace may hold on each runtime replica. Past it, its new connections are closed with `1013`, after an `error` event. | Half of WS_MAX_CONNECTIONS |
+| WS_DISABLED_MODULES | runtime | Comma-separated WebSocket modules whose connections are closed with `1013`, after an `error` event, whatever the workspaces declare. An emergency switch, for example `voice`. | None |
+| WS_PING_INTERVAL_MS | runtime | WebSocket ping interval in milliseconds. Keep it well under the shortest idle timeout of the proxies in front of the platform (ingress, load balancer). | 10000 |
+| WS_STATS_INTERVAL_MS | runtime | How often, in milliseconds, the runtime logs the load of its WebSocket connections | 60000 |
+| VOICE_MAX_SESSION_MS | runtime | Maximum duration of a voice session in milliseconds. Keep the `session_minutes` voice quota of the LLM Gateway (30 by default) equal to it. | 1800000 |
+| VOICE_IDLE_MS | runtime | A voice session where the user has not spoken for this long, in milliseconds, and no answer is playing, is closed | 120000 |
+| VOICE_DRAIN_MS | runtime | On shutdown, time in milliseconds the running voice turns may take to finish, so that their answers are stored. Keep it under the termination grace period of the runtime pod. | 20000 |
 
 <Note>
 **`FETCH_ALLOW_H2` and LLM streaming.** Some corporate egress proxies and TLS-inspecting
