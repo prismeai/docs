@@ -264,6 +264,150 @@ Adding a new front domain later is then a three-line change: add it to `global.c
 
 ---
 
+## WebSocket connections and voice sessions
+
+Voice sessions with an agent run over a WebSocket that the runtime serves itself, with no dedicated pod. The client connects to `wss://<api host>/v2/workspaces/<workspace>/ws/<path>` and the api-gateway forwards the connection to the runtime. A workspace declares such an endpoint with a `when.ws` trigger: Agent Factory declares the voice one, `/v2/workspaces/slug:agent-factory/ws/v1/agents/<agent id>`.
+
+### Route the connections through the api-gateway
+
+The `prismeai-core` chart adds the route to the api-gateway ConfigMap. It is off by default: turn it on in your values when you upgrade the api-gateway to an image that serves WebSocket triggers.
+
+```yaml
+prismeai-api-gateway:
+  config:
+    workspaceWs:
+      enabled: true
+```
+
+Do not turn it on with an older api-gateway image. That image cannot keep the WebSocket upgrades apart: once the route has received a request, the runtime would also take the upgrades of `/socket.io`, which carry the live updates of the platform. With the route off, only the voice sessions are unreachable.
+
+If you maintain the gateway ConfigMap yourself, add the endpoint, its pipeline, and the `pathFilter` of the `sockets` pipeline:
+
+```yaml
+endpoints:
+  workspaceWs:
+    path: '/v2/workspaces/:workspaceId/ws/*'
+
+pipelines:
+  - name: sockets
+    endpoints:
+      - socket.io
+    policies:
+      - authentication: {}
+      - proxy:
+          service: events
+          websockets: true
+          pathFilter: '/socket.io'
+
+  - name: workspaceWs
+    endpoints:
+      - workspaceWs
+    policies:
+      - authentication:
+          optional: true
+      - proxy:
+          service: runtime
+          websockets: true
+          pathFilter: '/v2/workspaces/:workspaceId/ws/'
+```
+
+Without the route, the connection closes before it opens (code `1006` in a browser) and nothing reaches the runtime logs.
+
+### Keep the connections open
+
+A voice session lasts up to 30 minutes. The runtime pings the client every 10 seconds (`WS_PING_INTERVAL_MS`), so that the idle timeouts on the way do not close it. Once the connection is open, the api-gateway sets no idle timeout of its own on it: only the proxies in front of the platform do. Keep the idle timeout of every proxy in front of the platform (ingress, load balancer) at 60 seconds or more. If one closes idle connections sooner, lower `WS_PING_INTERVAL_MS` under its timeout.
+
+The runtime connects to the speech providers itself, through `HTTP_PROXY` / `HTTPS_PROXY` when they are set, as for the `fetch` instruction. See [Network policies](/self-hosting/kubernetes/network-policies) for the endpoints to allow.
+
+### Authenticate the connections
+
+A client authenticates with its access token, in the `Authorization` header or in the WebSocket sub-protocol, as the mobile apps do. A browser page of the platform can also rely on the session cookie. The api-gateway accepts the cookie only from the origins its CORS rule accepts: `CONSOLE_URL`, the workspace custom domains and `CORS_ADDITIONAL_ALLOWED_ORIGINS` (see [CORS](#cors)). A third-party site that opens a voice session must be in that list, or pass a token. The token never goes in the query string.
+
+### Size and protect the runtime
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `WS_MAX_CONNECTIONS`<br/>Helm: `prismeai-runtime.env` | `200` | Open WebSocket connections on each runtime replica. Past it, a new connection is accepted, told why in an `error` event, and closed with `1013` (Try Again Later): a browser never sees the HTTP status of a refused upgrade. Add runtime replicas rather than raising it far: the voice sessions share the replica with the automations. |
+| `WS_MAX_CONNECTIONS_PER_WORKSPACE`<br/>Helm: `prismeai-runtime.env` | Half of `WS_MAX_CONNECTIONS` | Open connections one workspace may hold on a runtime replica. Any workspace may declare a WebSocket trigger, so none can take the connections of the others. All the voice sessions go through Agent Factory: this is also their cap per replica. |
+| `WS_DISABLED_MODULES`<br/>Helm: `prismeai-runtime.env` | - | Emergency switch. `voice` turns every new voice session away with `1013`, whatever the workspaces declare. |
+| `VOICE_MAX_SESSION_MS`<br/>Helm: `prismeai-runtime.env` | `1800000` (30 min) | Maximum duration of a voice session. |
+| `VOICE_IDLE_MS`<br/>Helm: `prismeai-runtime.env` | `120000` (2 min) | A session where the user has not spoken for this long, with no answer playing, is closed. An open microphone streams silence, which the transcription provider bills all the same. |
+| `VOICE_DRAIN_MS`<br/>Helm: `prismeai-runtime.env` | `20000` | When a runtime pod stops, the voice turns still running have this long to finish, so that their answers are stored. Keep it under the termination grace period of the pod (the chart sets none, so 30 seconds, the Kubernetes default). |
+
+### Configure the speech providers
+
+Voice sessions only work with Azure for now. In the LLM Gateway workspace configuration:
+
+- **Live transcription** needs a transcription model deployed on an Azure OpenAI resource declared in `providers.azure_openai.resources`, with realtime transcription (`/openai/v1/realtime?intent=transcription`). A model on another provider refuses the session with `UNSUPPORTED_PROVIDER`; a deployment without realtime transcription fails when the session opens.
+- **Speech synthesis** goes to Azure AI Speech on the same resource (an AI Services resource), with the same key.
+
+```yaml
+# LLM Gateway workspace, index.yml > config.value
+providers:
+  azure_openai:
+    resources:
+      - resource: my-ai-services        # <resource>.openai.azure.com and <resource>.cognitiveservices.azure.com
+        api_key: '{{secret.azure_key}}'
+        deployments: [my-transcribe]     # deployment names serving realtime transcription
+model_aliases:
+  my-transcribe-model: my-transcribe     # catalog id -> deployment, when they differ
+voice:
+  stt_model: my-transcribe-model         # transcription model of voice sessions
+  tts_voice: en-US-AvaNeural             # Azure voice (default fr-FR-DeniseNeural)
+  # tts_region: westeurope               # use the regional speech endpoint instead of the resource's own
+  turn_detection:
+    silence_duration_ms: 500             # silence that ends a turn, 200 to 2000
+  noise_reduction: none                  # none (default), near_field or far_field
+  filler:
+    enabled: true                        # short expressions while the agent works
+```
+
+| Key under `voice` | Default | Description |
+|-----|---------|-------------|
+| `stt_model` | `az-gpt-transcribe` | Catalog id of the transcription model. Set it: the default may not exist on your platform. An organization's default transcription model (AI Governance) replaces it. |
+| `tts_voice` | `fr-FR-DeniseNeural` | Azure voice of the answers. |
+| `tts_region` | - | Sends synthesis to `<region>.tts.speech.microsoft.com` instead of `<resource>.cognitiveservices.azure.com`. |
+| `turn_detection.silence_duration_ms` | `500` | Silence, in milliseconds, that ends the user's turn (200 to 2000). |
+| `noise_reduction` | `none` | Noise reduction of the transcription provider. `near_field` can clip the start of words caught by a distant microphone; browsers and phones already reduce noise. |
+| `filler.enabled`, `filler.phrases.<language>.start` / `.waiting` | on, built-in phrases | Short expressions said while the agent works. |
+
+Each user may also ask for a speech rate when opening a session (`rate`, 0.5 to 2), and an organization can turn voice off in AI Governance (**Allow voice conversations**).
+
+| Session refused with | Cause |
+|-----|-----|
+| `UNSUPPORTED_PROVIDER` | The transcription model is not deployed on a declared Azure OpenAI resource. |
+| `VOICE_DISABLED` | The organization turned voice off. |
+| `FORBIDDEN` | No signed-in user, or no **Use Audio Transcriptions** permission. |
+| `QUOTA_EXCEEDED` | A voice quota of the user is reached (see below). |
+
+### Voice quotas
+
+The LLM Gateway, not the runtime, sets the quotas of each user, whatever their organization. They live in its workspace configuration, under `config.value.voice.quotas.per_user`:
+
+```yaml
+# workspaces/llm-gateway/index.yml
+config:
+  value:
+    voice:
+      quotas:
+        per_user:
+          sessions_per_hour: 20
+          minutes_per_day: 120
+          session_minutes: 30
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `sessions_per_hour` | `20` | Voice sessions a user may open per hour. |
+| `minutes_per_day` | `120` | Voice session time a user may spend per 24 hours. A session counts the time it stays open, whether the user speaks or not. |
+| `session_minutes` | `30` | Time one session reserves when it opens. Keep it equal to `VOICE_MAX_SESSION_MS`. |
+
+A missing or `0` value falls back to its default. Both windows start with the first use and are fixed, not sliding. When a session opens, it reserves the rest of the daily time, up to `session_minutes`. The runtime closes the session once that reservation is used, and gives back what the session did not use when it ends. A session refused for its quota closes with `QUOTA_EXCEEDED`, and the message tells the user when to try again.
+
+To deploy the keys, edit `index.yml` and run a platform pull, or change them live with `PATCH /v2/workspaces/{workspaceId}/config`, as described in **Deploying them** under **Requiring identity headers** in [Model governance](/products/ai-governance/model-governance) (a pull does not rewrite the configuration when `index` is excluded). That endpoint replaces the whole `value` object: send the complete configuration, providers included, or you wipe the gateway's configuration.
+
+---
+
 ## Event retention and cleanup
 
 The platform produces a large volume of activity events. Tune retention or you'll outgrow your Elasticsearch or OpenSearch cluster.
@@ -318,7 +462,7 @@ The settings below are the most often tuned; see [Crawler & SearchEngine Microse
 | `REQUEST_QUEUES_POLLING_SIZE`<br/>Helm: `prismeai-crawler.env` | `1` | Concurrent requests per pod. `8` for typical document mix. |
 | `REQUEST_QUEUES_POLLING_INTERVAL`<br/>Helm: `prismeai-crawler.env` | `2` s | Queue poll frequency. |
 | `DEFAULT_ENGINE_WEBPAGES_LIMIT`<br/>Helm: `prismeai-crawler.env` | `30000` | Max pages indexed per search engine before crawling stops. |
-| `CRAWLER_RELIABILITY_MODE`<br/>Helm: `prismeai-crawler.env`, `prismeai-searchengine.env` | `legacy` | Choose `legacy`, `durable-webhooks` (durable, at-least-once webhooks), or `full` (also adds atomic crawl admission and idle shutdown). Set the same value on both services. In `full`, `/index` may return `503` under backpressure. See [Reliability mode](/self-hosting/entreprise/crawler-searchengine#reliability-mode). |
+| `CRAWLER_RELIABILITY_MODE`<br/>Helm: `prismeai-crawler.env`, `prismeai-searchengine.env` | `full` | Choose `legacy`, `durable-webhooks` (durable, at-least-once webhooks), or `full` (also adds atomic crawl admission and idle shutdown). Set the same value on both services. In `full`, `/index` may return `503` under backpressure. See [Reliability mode](/self-hosting/entreprise/crawler-searchengine#reliability-mode). |
 
 <Note>
   The crawler pair requires Redis to use `maxmemory-policy=noeviction`. The searchengine checks it at startup in every mode; the crawler also checks it in `durable-webhooks` and `full`. See [Redis configuration](/self-hosting/databases/redis#maxmemory-policy-per-instance).
