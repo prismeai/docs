@@ -45,6 +45,8 @@ tags:
   description: Aggregate dashboard statistics.
 - name: Skills
   description: Prompt/instruction registry entries.
+- name: Organizations
+  description: Organization-level settings of the knowledge bases.
 - name: Admin
   description: Platform health probe called by the AI Governance Infrastructure page. Requires elevated permissions, a platform administrator session (`platformRole` `superadmin` or `root`).
 paths:
@@ -124,6 +126,8 @@ paths:
                   description: |
                     Optional expiry policy persisted on the store row
                     (e.g. conversation-scoped stores).
+                decryptable_labels:
+                  $ref: '#/components/schemas/DecryptableLabelList'
       responses:
         '201':
           description: Knowledge base created (status `creating` until provisioned, then `active`).
@@ -137,6 +141,8 @@ paths:
           $ref: '#/components/responses/Error401'
         '403':
           $ref: '#/components/responses/Error403'
+        '409':
+          $ref: '#/components/responses/DecryptableLabelsLocked'
         '429':
           $ref: '#/components/responses/Error429'
         '500':
@@ -284,7 +290,14 @@ paths:
         `crawl_settings.paused` writes the store-level pause directly:
         creating or mutating seeds can never change it. A crawler-sync
         failure fails the PATCH (`CRAWLER_SYNC_FAILED`, 502) before any
-        metadata mutation. Requires `editor`+.
+        metadata mutation. Requires `editor`+; `decryptable_labels` also
+        requires the base's owner, an admin of the base's organization
+        or a platform admin with editor access to it (403
+        `FORBIDDEN`); a list answers 409 `DECRYPTABLE_LABELS_LOCKED` when
+        the platform or the organization locked it, `null` is always
+        accepted. Allowing a label does not bring back a document already
+        refused under it: reindex that document (the base's bulk reindex
+        skips connector documents).
       security:
       - BearerAuth: []
       parameters:
@@ -351,6 +364,8 @@ paths:
                       nullable: true
                     paused:
                       type: boolean
+                decryptable_labels:
+                  $ref: '#/components/schemas/DecryptableLabelList'
       responses:
         '200':
           description: Updated knowledge base.
@@ -366,6 +381,8 @@ paths:
           $ref: '#/components/responses/Error403'
         '404':
           $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/DecryptableLabelsLocked'
         '502':
           description: '`CRAWLER_SYNC_FAILED` - pre-mutation crawler sync failed. Nested `Error` envelope.'
           content:
@@ -1002,7 +1019,10 @@ paths:
       tags:
       - Documents
       summary: List the document's chunks
-      description: Debug/quality review. Requires `reader`+.
+      description: |
+        Debug/quality review. Requires `reader`+. A document decrypted
+        under a sensitivity label outside the knowledge base's
+        decryptable labels answers 403 `LABEL_NOT_ALLOWED`.
       security:
       - BearerAuth: []
       parameters:
@@ -1033,7 +1053,15 @@ paths:
         '401':
           $ref: '#/components/responses/Error401'
         '403':
-          $ref: '#/components/responses/Error403'
+          description: Authorization denied (`FORBIDDEN`), or the document's sensitivity label is not one the knowledge base may decrypt (`LABEL_NOT_ALLOWED`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: LABEL_NOT_ALLOWED
+                  message: The document's sensitivity label is not one this knowledge base may decrypt
         '404':
           $ref: '#/components/responses/Error404'
   /v1/knowledge_bases/{knowledgeBaseId}/documents/{documentId}/source_url:
@@ -1626,6 +1654,9 @@ paths:
         join). They carry `document_id` + display `source_url` only - never
         `fetch_url`, never tokens. Resolve downloadable links lazily
         via `GET /documents/{document_id}/source_url`. Requires `reader`+.
+        A hit whose document was decrypted under a sensitivity label
+        outside the knowledge base's decryptable labels is left out, so
+        a page can hold fewer than `limit` hits.
       security:
       - BearerAuth: []
       requestBody:
@@ -2257,6 +2288,82 @@ paths:
                 $ref: '#/components/schemas/Error'
         '404':
           $ref: '#/components/responses/Error404'
+  /v1/orgs/{orgSlug}/decryptable_labels:
+    parameters:
+    - name: orgSlug
+      in: path
+      required: true
+      schema:
+        type: string
+        maxLength: 128
+      description: Organization slug. An organization admin may only name the session's organization (403 `FORBIDDEN` otherwise); a platform admin may name any.
+    get:
+      operationId: getOrgDecryptableLabels
+      tags:
+      - Organizations
+      summary: Read an organization's decryptable labels
+      description: |
+        The sensitivity labels the organization's knowledge bases may
+        decrypt, and what a base with no list of its own resolves to.
+        Platform admins and organization admins only.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: The organization's decryptable labels.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrgDecryptableLabels'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+    put:
+      operationId: setOrgDecryptableLabels
+      tags:
+      - Organizations
+      summary: Set an organization's decryptable labels
+      description: |
+        `labels` null inherits the platform's list; `immutable` true
+        locks the list for every knowledge base of the organization and
+        needs a list (400 `VALIDATION_ERROR` otherwise). Both are
+        replaced: an omitted `immutable` is false, so a PUT of `labels`
+        alone unlocks. A list is refused 409 when the platform locked its
+        own; `null` is always accepted. Platform admins and organization
+        admins only, a storage admin is not enough. Allowing a label does not bring back a document already
+        refused under it: reindex its knowledge base.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                labels:
+                  $ref: '#/components/schemas/DecryptableLabelList'
+                immutable:
+                  type: boolean
+                  default: false
+      responses:
+        '200':
+          description: The organization's decryptable labels, as stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrgDecryptableLabels'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '409':
+          $ref: '#/components/responses/DecryptableLabelsLocked'
   /v1/stats:
     get:
       operationId: getStats
@@ -2954,6 +3061,8 @@ components:
                 KB detail response. Read-only; not accepted on PATCH
                 (added 2026-07-20).
               nullable: true
+        decryptable_labels:
+          $ref: '#/components/schemas/DecryptableLabelsState'
         web_source_count:
           type: integer
           minimum: 0
@@ -2969,6 +3078,87 @@ components:
           type: integer
         updated_at:
           type: integer
+    DecryptableLabelList:
+      type: array
+      nullable: true
+      description: |
+        Sensitivity labels that may be decrypted: label GUIDs, and
+        `sharepoint-library` for a SharePoint library's protection
+        without a label. Trimmed, lower-cased and de-duplicated; anything
+        else is refused 400 `VALIDATION_ERROR` (`error.details.invalid`).
+        `null` inherits the level above, `[]` decrypts nothing.
+      items:
+        type: string
+      example:
+      - aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+      - sharepoint-library
+    DecryptableLabelsState:
+      type: object
+      readOnly: true
+      description: |
+        A knowledge base's decryptable labels, on create, GET and PATCH
+        (not on list items). Resolution: platform lock, organization
+        lock, the base's list, the organization's, the platform's.
+      properties:
+        value:
+          $ref: '#/components/schemas/DecryptableLabelList'
+        effective:
+          $ref: '#/components/schemas/DecryptableLabelList'
+        origin:
+          type: string
+          enum:
+          - platform
+          - org
+          - knowledge_base
+          - none
+          description: The level `effective` comes from; `none` restricts nothing.
+        locked_by:
+          type: string
+          enum:
+          - platform
+          - org
+          nullable: true
+          description: The level that locked the list, so `value` cannot be written.
+    OrgDecryptableLabels:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - decryptable_labels
+        org_slug:
+          type: string
+        value:
+          type: object
+          nullable: true
+          description: The organization's own setting; null until it sets one, as a knowledge base that inherits.
+          properties:
+            labels:
+              $ref: '#/components/schemas/DecryptableLabelList'
+            immutable:
+              type: boolean
+              description: Locks the list for every knowledge base of the organization; takes effect only with a list.
+        effective:
+          $ref: '#/components/schemas/DecryptableLabelList'
+        origin:
+          type: string
+          enum:
+          - platform
+          - org
+          - none
+          description: Where `effective` comes from for a knowledge base of the organization with no list of its own.
+        locked_by:
+          type: string
+          enum:
+          - platform
+          - org
+          nullable: true
+        updated_by:
+          type: string
+          nullable: true
+        updated_at:
+          type: string
+          nullable: true
     Document:
       type: object
       description: |
@@ -4190,6 +4380,21 @@ components:
             type: object
             additionalProperties: true
   responses:
+    DecryptableLabelsLocked:
+      description: |
+        `DECRYPTABLE_LABELS_LOCKED` - a list was sent while the platform
+        or the organization locked the decryptable labels
+        (`error.details.locked_by`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: DECRYPTABLE_LABELS_LOCKED
+              message: The decryptable labels are locked by the org
+              details:
+                locked_by: org
     Error400:
       description: Caller validation failure.
       content:
