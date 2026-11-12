@@ -1,6 +1,6 @@
 ---
 title: 'Google Search'
-description: 'Run Google web searches from Agent Creator agents and Builder workflows: synthesized grounded answers or rich filtered results, with a Google API key or service account'
+description: 'Run Google web searches from Agent Creator agents and Builder workflows: synthesized grounded answers (Gemini API or Vertex AI) or rich filtered results, with a Google API key or service account'
 ---
 
 <img
@@ -14,7 +14,7 @@ description: 'Run Google web searches from Agent Creator agents and Builder work
 
 The Google Search app exposes Google web search through a single `search` tool. It can be consumed two ways: as a remote MCP server that **Agent Creator** agents call as a tool, or as a Builder app whose instruction you call directly from DSUL. It runs in the **tenant app-instance context** (it resolves the installing workspace's own Google credential) and automatically routes between two backends depending on the tenant configuration:
 
-- **Gemini Grounding** (default, when no `cx` is set): behaves like a real google.com search of the **entire web** and returns a synthesized `answer` with cited sources.
+- **Gemini Grounding** (default, when no `cx` is set): behaves like a real google.com search of the **entire web** and returns a synthesized `answer` with cited sources. Grounding runs on the **Gemini API** by default, or on **Vertex AI** (Google Cloud's Gemini Enterprise Agent Platform) when the connection type is **Gemini Grounding via Vertex AI**: same request, same answer, much higher daily Grounding quotas, service-account JSON only.
 - **Custom Search JSON API** (legacy, when a Programmable Search Engine `cx` is set): returns ranked organic results with rich filters (date, site, language, file type) and image search, but searches **only the sites whitelisted in the Programmable Search Engine's context**, never the open web. Google has **removed the "Search the entire web" option for new Programmable Search Engines**, so this backend cannot cover the whole web; use Grounding (leave `cx` empty) for that.
 
 Authentication is a **Google Cloud API key** (`AIza…`) or a **service-account JSON** (signed into a short-lived Bearer token). Agents are identified by the capability **Scope** `context_id,agent_id,user_id` and gated by a per-workspace authorized-agents allowlist.
@@ -52,14 +52,15 @@ This connector is used by three different roles. Jump to the section that matche
 - A **Google** account with a **Google Cloud project**.
 - The matching API must be **enabled** in that project:
   - **Gemini API** (listed as **Generative Language API**, `generativelanguage.googleapis.com`), for the default Gemini Grounding backend.
+  - **Vertex AI API** (`aiplatform.googleapis.com`), for Gemini Grounding via Vertex AI. The Cloud Console may list it as **Agent Platform API**, since Google renamed Vertex AI to Gemini Enterprise Agent Platform. The service account also needs the **Vertex AI User** role (`roles/aiplatform.user`) on the project.
   - **Custom Search API** (`customsearch.googleapis.com`), for the legacy `cx` backend.
 - A **credential**, one of:
   - A **Google Cloud API key** (`AIza…`): *APIs & Services > Credentials > Create credentials > API key*.
-  - A **service-account key** JSON, for server-to-server use (signed JWT exchanged for a Bearer token).
+  - A **service-account key** JSON, for server-to-server use (signed JWT exchanged for a Bearer token). This is the only credential Vertex AI accepts.
 - For the Custom Search backend only: a **Programmable Search Engine** (the `cx` id), created at [programmablesearchengine.google.com](https://programmablesearchengine.google.com). A PSE searches **only the sites you add to its context**; Google has **retired the "Search the entire web" option for newly created engines**, so the Custom Search backend can no longer span the open web. For whole-web coverage, leave `cx` empty and use the Grounding backend.
 
 <Note>
-  The Gemini API free tier is limited (e.g. ~20 requests/day for `gemini-2.5-flash`). For production traffic, enable billing on the Cloud project or use the Custom Search backend (100 free queries/day, then paid).
+  The Gemini API free tier is limited (e.g. ~20 requests/day for `gemini-2.5-flash`), and even with billing enabled the Gemini API caps **Grounding with Google Search** at a low number of requests per day. For agents that search heavily, switch the connection type to **Gemini Grounding via Vertex AI**, whose Grounding quotas are much higher, or use the Custom Search backend (100 free queries/day, then paid).
 </Note>
 
 <Accordion title="Platform admin (Governance): one-time platform setup" icon="shield-halved">
@@ -76,15 +77,16 @@ This connector is used by three different roles. Jump to the section that matche
       The backend you use decides which API to enable in the Google Cloud project:
 
       - **Gemini Grounding (default).** Enable the **Gemini API**, listed in the Cloud Console as **Generative Language API** (`generativelanguage.googleapis.com`); the two names are the same service. *Grounding with Google Search* is **not** a separate API to enable: it is the `google_search` tool exposed inside the Gemini `generateContent` call, so enabling the Gemini API is all that the Grounding backend needs.
+      - **Gemini Grounding via Vertex AI.** Enable the **Vertex AI API** (`aiplatform.googleapis.com`, listed as **Agent Platform API** in recent consoles) and grant the service account the **Vertex AI User** role (`roles/aiplatform.user`) on the project.
       - **Custom Search (legacy, `cx` set).** Enable the **Custom Search API** (`customsearch.googleapis.com`) and create a **Programmable Search Engine** at [programmablesearchengine.google.com](https://programmablesearchengine.google.com), noting its `cx`. Note the scope: a PSE returns results **only from the sites whitelisted in its context**, never the whole web; Google has **removed the "Search the entire web" option for new engines**. For broad web coverage, leave `cx` empty and use the Grounding backend instead.
 
       Enable it from **APIs & Services > Library** (or run `gcloud services enable generativelanguage.googleapis.com`).
     </Step>
     <Step title="Get a Google credential">
-      In the [Google Cloud Console](https://console.cloud.google.com/apis/credentials), in that same project, create an **API key** (or a service-account key JSON). For a service account, the connector requests the `https://www.googleapis.com/auth/generative-language` scope when exchanging the JWT.
+      In the [Google Cloud Console](https://console.cloud.google.com/apis/credentials), in that same project, create an **API key** (or a service-account key JSON). For a service account, the connector requests the `https://www.googleapis.com/auth/generative-language` and `https://www.googleapis.com/auth/cloud-platform` scopes when exchanging the JWT. Vertex AI only accepts a service-account key JSON.
     </Step>
     <Step title="Enter the key through the core workspace's config app">
-      Open the central `google-search` workspace and launch its **Configuration app** maintainer view: `<studio>/apps/google-search` (e.g. `https://studio.prisme.ai/apps/google-search`). Follow the in-app instructions to paste the **platform global key** (and optional `cx`). The app stores it in the core workspace's secrets for you; do not edit Studio's raw Secrets by hand. The global key stays in the `google-search` workspace and is never inherited by tenant instances; only search **results** are returned to tenants (proxied through the core `centralSearch` webhook).
+      Open the central `google-search` workspace and launch its **Configuration app** maintainer view: `<studio>/apps/google-search` (e.g. `https://studio.prisme.ai/apps/google-search`). Set **Connection type** to **Gemini Grounding**, **Gemini Grounding via Vertex AI** or **Legacy Custom Search**, paste the **platform global key**, then fill in `cx` for the legacy mode, or the Gemini model for Grounding, plus the optional **Google Cloud project** and **Vertex AI location** for Vertex AI. Reopening the view prefills the connection type, `cx`, the model, the project and the location; the credential itself is never returned. To change only those fields later, leave the credential field empty and save again: the stored credential is kept. The app stores it in the core workspace's secrets for you; do not edit Studio's raw Secrets by hand. The global key stays in the `google-search` workspace and is never inherited by tenant instances; only search **results** are returned to tenants (proxied through the core `centralSearch` webhook).
     </Step>
   </Steps>
 
@@ -290,16 +292,26 @@ This connector is used by three different roles. Jump to the section that matche
     | **Google Cloud API key** | An `AIza…` key (sent as `X-goog-api-key`) | Simplest setup; interactive / low-volume use |
     | **Service-account JSON** | A Google service-account key JSON (signed into a short-lived Bearer token, cached) | Server-to-server, no interactive key rotation |
 
-    The **backend** is selected automatically from the `cx` field:
+    The **backend** is selected from the **Connection type** of the configuration app, stored as the `cx` field and, for Vertex AI, `mode: vertex`:
 
     | Backend | Selected when | Behavior |
     |---------|---------------|----------|
     | **Gemini Grounding** (default) | `cx` is empty | Real google.com search of the whole web; returns a synthesized `answer` + cited sources. `options.*` are hints. |
+    | **Gemini Grounding via Vertex AI** | Connection type **Gemini Grounding via Vertex AI** (`mode: vertex`; a leftover `cx` is ignored) | The same Grounding search and answer, served by Vertex AI on your Google Cloud project, with much higher daily Grounding quotas than the Gemini API. Requires a service-account JSON and the Vertex AI API. |
     | **Custom Search JSON API** (legacy) | `cx` is set (a Programmable Search Engine id) | Ranked organic results with rich filters (`num`, `dateRestrict`, `siteSearch`, language) and image search. Scoped to the **sites whitelisted in the PSE context**, never the open web (Google retired "Search the entire web" for new engines). |
 
     <Note>
       Credentials are provisioned into the workspace's Secrets and resolved server-side. The agent allowlist (**Authorized agents**) gates which Agent Creator agents may call the MCP endpoint; see the *Agent builder* tab. A workspace with no credential of its own transparently falls back to the platform global key (if a *Platform admin* set one).
     </Note>
+
+    Vertex AI mode has two optional fields in the configuration app:
+
+    | Field | Description |
+    |-------|-------------|
+    | **Google Cloud project** | Defaults to the `project_id` of the service account; set it when Vertex AI is billed on another project. Letters, digits, `.`, `:` and `-` only. |
+    | **Vertex AI location** | Defaults to `global`, where the most Gemini models are available. A region such as `europe-west1` pins the regional endpoint (`https://<location>-aiplatform.googleapis.com`), and only works if the model is offered there. |
+
+    **Test connection** in the configuration app saves the credential, then makes one lightweight authenticated call: `GET v1beta/models` in Grounding mode, a free `countTokens` call on the configured model in Vertex AI mode (which checks the service account, the project, the API activation and the model availability in the location at once), or `customsearch/v1` with `num=1` in legacy mode. It reports the resolved backend: `grounding`, `vertex`, `customSearch`, or `central` when the workspace runs on the platform global key.
 
     ## Available Instructions
 
@@ -312,7 +324,7 @@ This connector is used by three different roles. Jump to the section that matche
     | `search` | Run a Google web search. `q` (required) is the query; combine Google operators inside it (`site:`, `intitle:`, `-exclude`, `"exact phrase"`). `options` carries fine-grained filters (date, site, language, file type, image search) honored by the Custom Search backend and treated as hints by Grounding. The backend is auto-selected from the tenant `cx`. | `{ query, backend, answer, totalResults, searchQueries, items: [{ title, link, displayLink, snippet }], warnings }` |
 
     <Note>
-      `Returns` shows the shape of the operation output. In Grounding mode `answer` is the synthesized response and `items` are the cited sources; in Custom Search mode `answer` is empty and `items` are the ranked organic results.
+      `Returns` shows the shape of the operation output. `backend` is `grounding` in both Grounding modes, including Vertex AI, and `customSearch` in legacy mode: unlike **Test connection**, `search` never reports `vertex`. In Grounding mode `answer` is the synthesized response and `items` are the cited sources; in Custom Search mode `answer` is empty and `items` are the ranked organic results.
     </Note>
 
     ## DSUL Examples
@@ -372,9 +384,9 @@ This connector is used by three different roles. Jump to the section that matche
 |-----------|---------|
 | `400` | Bad request: invalid parameters or a malformed query. |
 | `401` | Authentication failed: the Google API key is missing, invalid or revoked. |
-| `403` | Forbidden: the key lacks access, or the matching API is not enabled (Generative Language API for Grounding, Custom Search API for the legacy `cx` backend). |
+| `403` | Forbidden: the key lacks access, or the matching API is not enabled (Generative Language API for Grounding, Custom Search API for the legacy `cx` backend). In Vertex AI mode: the Vertex AI API (Agent Platform API) is not enabled on the project, or the service account lacks `roles/aiplatform.user`. |
 | `404` | Not found: wrong endpoint or resource. |
-| `429` | Rate limit / quota exceeded: back off and retry (the Gemini free tier is especially low). |
+| `429` | Rate limit / quota exceeded: back off and retry (the Gemini free tier is especially low). In Vertex AI mode, the Google Cloud project hit a Vertex AI quota. |
 | `500` / `503` | Google service error: transient; retry shortly. |
 
 ### Common Issues
@@ -386,6 +398,18 @@ This connector is used by three different roles. Jump to the section that matche
 **"The platform global Google key is not configured" / "No platform global Google key is configured"**: The workspace has no credential of its own and no platform global key is set. Paste a Google API key in the config app, or ask the platform administrator to set the global key on the core `google-search` workspace.
 
 **"Google API credential is malformed"**: The pasted value is neither a valid `AIza…` API key nor a parseable service-account JSON. Re-copy the credential from the Google Cloud Console.
+
+**"Rate limit / quota exceeded while searching Google via Grounding"**: In Grounding mode, the Grounding quota of the Gemini API is exhausted for the day. Switch the connection type to **Gemini Grounding via Vertex AI**, whose Grounding quotas are much higher. In Vertex AI mode, the project hit a Vertex AI quota: check the quotas of the Google Cloud project under **IAM & Admin > Quotas** and request an increase if needed.
+
+**"Forbidden while … on Vertex AI"**: The Vertex AI API (Agent Platform API) is not enabled on the project, or the service account lacks `roles/aiplatform.user` on it. Enable the API and grant the role, then select **Test connection** again.
+
+**"Vertex AI requires a service-account JSON credential"**: **Gemini Grounding via Vertex AI** was chosen with an `AIza…` API key. Paste a service-account key JSON instead, or switch back to **Gemini Grounding**.
+
+**"Vertex AI needs a Google Cloud project id"**: The service-account JSON has no `project_id`. Fill in **Google Cloud project** in the configuration app.
+
+**"Invalid Vertex AI project id" / "Invalid Vertex AI location"**: The project or location holds characters that cannot appear in a Google Cloud ID. Fix the value; the connector rejects it before any call to Google.
+
+**"Publisher model … was not found or your project does not have access to it"** (Vertex AI): The Gemini model is not offered in the configured location, or the Vertex AI API is not enabled on the project. Leave **Vertex AI location** empty to use `global`, check the model name, and enable the API.
 
 **Image search returns nothing / an error**: `searchType: image` only works on the **Custom Search** backend. Configure a Programmable Search Engine `cx` in the config app; in Grounding mode image search is rejected.
 
@@ -399,6 +423,9 @@ This connector is used by three different roles. Jump to the section that matche
   </Card>
   <Card title="Grounding with Google Search" icon="robot" href="https://ai.google.dev/gemini-api/docs/google-search">
     How Gemini grounds answers with Google Search, the default backend of this connector.
+  </Card>
+  <Card title="Grounding with Google Search on Vertex AI" icon="google" href="https://cloud.google.com/vertex-ai/generative-ai/docs/grounding/grounding-with-google-search">
+    The same Grounding served by Vertex AI, used by the **Gemini Grounding via Vertex AI** connection type.
   </Card>
   <Card title="Tool Agents" icon="robot" href="/products/agent-factory/capabilities">
     Learn how Agent Creator agents consume MCP tools in Prisme.ai.

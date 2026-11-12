@@ -28,7 +28,15 @@ npm run swagger:transform
 
 ### Publishing Changes
 
-Install our Github App to auto propagate changes from your repo to your deployment. Changes will be deployed to production automatically after pushing to the default branch. Find the link to install on your dashboard. 
+Mintlify deploys `main` to https://docs.prisme.ai on every push that changes files (a push with an empty commit deploys nothing). It builds directly from this repository, connected in the Mintlify dashboard (**Git Settings**), and is notified by its webhook (GitLab **Settings > Webhooks**, `leaves.mintlify.com`, push events). The Mintlify GitHub App is suspended.
+
+### Checking the docs
+
+The project runs the following CI/CD jobs:
+
+- **`validate`** and **`broken-links`** run `mint validate` and `mint broken-links` on every push or merge request. They do not block yet, because `main` still has errors; make them blocking (`allow_failure: false`) once `main` passes.
+- **`pages`** runs on every push to `dev`. It exports the docs as a static site (`mint export`) and publishes it on this project's GitLab Pages site, https://dev.docs.prisme.ai, visible to project members only, as the `integration` environment. The export takes about four minutes.
+- Mintlify deploys `main` to https://docs.prisme.ai itself, through its GitLab webhook.
 
 #### Troubleshooting
 
