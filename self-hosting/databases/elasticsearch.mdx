@@ -381,9 +381,21 @@ Names starting with `.ds-events-` are datastreams underlying indexes and can be 
 
 **If events data cannot be lost**, the [existing indexes must be manually reindexed with the appropriate mapping](#reindexing-events-with-default-mapping).
 
-### Reconcile events mappings
+### Fix the mapping of events indices
 
-The fields an event schema declares (`events.types.<type>.schema` in a workspace `index.yml`) are mapped under `aggPayload` when the schema is saved. If the events indices of a workspace miss these fields (schema never applied, mapping update rejected by an older version), aggregations on them return nothing, without error, although the values are stored in the events.
+The fields an event schema declares (`events.types.<type>.schema` in a workspace `index.yml`) are mapped under `aggPayload` when the schema is saved. If the events indices of a workspace miss these fields (schema never applied, mapping update rejected by an older version), aggregations on them return nothing, without error, although the values are stored in the events. Typical symptom: AI Insights shows no statistics, or zeros, for an organization whose agents are used.
+
+Two procedures exist. **Start with the reconciliation**: it is enough whenever fields are missing, which is the case of empty analytics.
+
+| | [Reconcile events mappings](#reconcile-events-mappings) | [Reindex events with default mapping](#reindexing-events-with-default-mapping) |
+|---|---|---|
+| Use it when | Fields of the schema are not mapped: analytics or AI Insights empty while events exist, `Could not update Elasticsearch events mapping` when saving a schema | A field already mapped must change type (e.g. `text` to `keyword`), or events must be dropped to free disk space |
+| What it does | Adds the missing fields to the existing indices, rolls the data stream over when its write index cannot get them, then rewrites in place only the events whose fields are not indexed yet | Copies every event of the data stream into a new one with the current mapping, deletes the original data stream, then copies the events back |
+| Field type change | No: reported as a conflict, older indices keep their type until their retention ends | Yes |
+| Risk | None: nothing is deleted, the reindexing runs in background and can be rerun | Deletes the data stream: check every `_reindex` result before going on |
+| Effort | One or two API calls per workspace | Several Elasticsearch requests per data stream |
+
+### Reconcile events mappings
 
 The **events** service can realign the events indices of a workspace with the schema its DSUL declares, and reindex the events stored before their fields were mapped. Through the **api-gateway**, as a **super admin**:
 
@@ -435,12 +447,14 @@ When the call also rolled the data stream over, ILM may force merge the previous
 The schemas are read from the workspaces API with the caller's token, or, without one, directly from the workspaces service with `INTERNAL_API_KEY`: `WORKSPACES_API_URL` must then be set on `prismeai-events`.
 
 <Info>
-Analytics computed from these events (AI Insights rollups) are not recomputed: refresh them once the reindexing task is completed.
+AI Insights figures read live from the events (overview totals) show up once the reindexing task is completed. Its daily statistics (consumption, activity charts) are stored per day and not recomputed: rebuild the affected period by running the `jobs/backfill-org-analytics` automation of the AI Insights workspace from the builder, with `{ "orgSlug": "<org>", "from": "<first day>", "to": "<day after the last one>" }`.
 </Info>
 
 To change the type of a field already mapped, follow the procedure below instead.
 
 ### Reindexing events with default mapping
+
+This procedure rewrites a whole data stream. For missing fields, [Reconcile events mappings](#reconcile-events-mappings) is enough and safer: use this one only to change the type of a field already mapped, or to drop events.
 
 Follow these steps in order to reindex a workspace events datastream with the default index settings & mappings initialized (or updated) by `prismeai-events`:
 
