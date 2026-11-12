@@ -1,0 +1,102 @@
+---
+title: "Show an interactive view from an MCP tool in the chat"
+description: "Agent builder: make an MCP tool display an interactive view (MCP Apps) under its call in the conversation, with its actions governed by the agent's tool permissions."
+---
+
+Use this procedure to make a tool of your MCP server display an interactive view in the chat, following the [MCP Apps](https://modelcontextprotocol.io/seps/1865-mcp-apps-interactive-user-interfaces-for-mcp) standard. When it succeeds, the view appears under the tool call in the conversation, and the actions the user takes in it call your server through the agent.
+
+```mermaid
+flowchart LR
+  T["Tool result with _meta.ui.resourceUri"] --> C["Chat reads the ui:// view"]
+  C --> F["Sandboxed iframe"]
+  F -->|"tools/call"| R["Agent relay: tool permissions, approval, audit"]
+  R -->|"MCP"| S["Your MCP server"]
+```
+
+The view runs in an isolated frame: it has no cookie, no session and no network access. Every call it makes goes through the agent, under the same [tool permissions](/products/agent-factory/tool-permissions) as the calls of the model.
+
+## Before you begin
+
+- **Who:** an agent builder who can edit the agent, and the owner of the MCP server code.
+- **Where:** your MCP server, then Agent Factory.
+- **Requires:** an MCP server attached to the agent as a tool (see [Capabilities](/products/agent-factory/capabilities#tools)). A server hosted in a workspace of the platform works as is. An external server must be listed by a platform administrator in `config.mcpApps.allowedServers` of the Agent Factory workspace (URL prefixes), editable in Builder with **Edit Workspace YAML** (`index.yml`).
+- **Impact:** every conversation of the agent that calls the tool shows the view.
+
+## Declare the view on your server
+
+<Steps>
+  <Step title="Point the tool to a view">
+    In the tool definition returned by `tools/list`, add `_meta.ui.resourceUri` with a `ui://` URI of your server, for example `ui://notes/board`. URIs under `ui://agent-factory/` are reserved to the platform and ignored.
+  </Step>
+  <Step title="Serve the view">
+    Answer `resources/read` for that URI with one content of mime type `text/html;profile=mcp-app` whose `text` is the HTML page of the view (at most 2,000,000 characters). The page talks to the chat over `postMessage`, as defined by MCP Apps.
+  </Step>
+  <Step title="Choose who can call each tool">
+    Set `_meta.ui.visibility` on each tool: `["model", "app"]` (the default) lets both the model and the view call it; `["app"]` keeps it for the view only, hidden from the model. A view can only call tools whose visibility lists `app`.
+  </Step>
+  <Step title="Declare the external origins the view needs">
+    Optional: the view cannot load scripts, images or fonts from other origins, nor fetch anything, unless the resource declares them in `_meta.ui.csp` (`resourceDomains`, `connectDomains`, `frameDomains`).
+  </Step>
+</Steps>
+
+To write the view in React without bundling React, load the platform's view runtime with a relative URL, which the chat always allows:
+
+```html
+<div id="root"></div>
+<script src="/mcp-app-runtime/v1.js" data-bundle-url="https://example.com/views/board.js" data-app-name="board"></script>
+```
+
+Your bundle is a CommonJS module whose default export is a React component: the runtime provides `react`, `react-dom` and `@prisme/mcp-apps`, connects the view to the chat, applies the chat theme, and renders the component with `{ app }`. Add the bundle's origin to `resourceDomains`.
+
+## Govern the actions of the view
+
+In Agent Factory, set the [tool permissions](/products/agent-factory/tool-permissions#per-tool-overrides) of the server's tools as for any tool. A tool with `annotations.destructiveHint` and no rule of the agent asks for approval. When a view calls a tool that needs approval, the approval card appears under the view and the call runs only after **Approve**.
+
+The chat also asks the user before a view acts on the conversation:
+
+| The view asks to | The user sees |
+|---|---|
+| Put text in the message box | **Message suggested by \<app\>**, with **Insert** (fills the box without sending) or **Ignore** |
+| Open a link | **Open this link?**, with **Open** or **Cancel** |
+
+A view can keep values for the user across reloads (at most 100 KB, 200 keys, 20 KB per value).
+
+## Verify the result
+
+1. In the agent's playground, send a message that makes the agent call the tool. The view appears under the tool call, with **App: \<app\> (via \<server\>)**.
+2. In the view, trigger an action that calls a tool marked `["app"]`. The view shows the result, and the tool does not appear in the tools the model can call.
+3. Reload the conversation. The view appears again from the history.
+
+## Troubleshooting
+
+### `The app returned no view.`, `The app view is not a web page.`
+
+**Cause:** `resources/read` returns no content, or a content that is not `text/html`.
+
+**Owner:** the owner of the MCP server.
+
+**Resolution:** return one content with mime type `text/html;profile=mcp-app` and the HTML in `text`, then reload the conversation.
+
+### `The app did not answer in time. The action may still be running.`
+
+**Cause:** the tool took longer than the request timeout. The tool may still finish on the server.
+
+**Owner:** the owner of the MCP server.
+
+**Resolution:** return quickly with an identifier, and give the view a tool marked `["app"]` that reports the progress. Do not let the user repeat the action blindly.
+
+### `The app could not be displayed` for an external server
+
+**Cause:** the server is not hosted on the platform and its URL is not listed in `config.mcpApps.allowedServers`. The agent refuses to relay its view.
+
+**Owner:** the platform administrator.
+
+**Resolution:** add the server URL prefix to `config.mcpApps.allowedServers`, then select **Retry** on the view.
+
+### The tool result shows no view
+
+**Cause:** the tool definition has no `_meta.ui.resourceUri`, or its URI is under the reserved `ui://agent-factory/` prefix.
+
+**Owner:** the owner of the MCP server.
+
+**Resolution:** fix the tool definition, then send the message again. The agent keeps the server's tool list for up to 5 minutes: save the agent to refresh it at once.
