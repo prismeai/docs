@@ -12,7 +12,7 @@ description: 'Extract text and structured data from images and documents with Az
   style={{ float: "left", marginRight: "1.25rem", marginBottom: "0.5rem" }}
 />
 
-The Azure OCR app exposes two Azure AI services behind a single Prisme.ai connector: **Azure Computer Vision** for lightweight image OCR and visual analysis (Read, Caption, Tags, Objects, People) and **Azure Document Intelligence** for structured extraction of documents (layouts, invoices, receipts, ID documents). It can be consumed two ways: as a remote MCP server that **Agent Creator** agents call through two entity tools (`image`, `document`), or as a Builder app whose instructions you call directly from DSUL. It runs in the **tenant app-instance context**: each workspace pastes its own per-service Azure credentials (endpoint hostname + API key), resolved server-side and never exposed to the agent. Agents are identified by the capability **Scope** `context_id,agent_id,user_id` and gated by a per-workspace authorized-agents allowlist.
+The Azure OCR app exposes two Azure AI services behind a single Prisme.ai connector: **Azure Computer Vision** for lightweight image OCR and visual analysis (Read, Caption, Tags, Objects, People) and **Azure Document Intelligence** for structured extraction of documents (layouts, invoices, receipts, ID documents). It can be consumed two ways: as a remote MCP server that **Agent Creator** agents call through two entity tools (`image`, `document`), or as a Builder app whose instructions you call directly from DSUL. It runs in the **tenant app-instance context**: each workspace pastes its own per-service Azure credentials (endpoint hostname + API key), resolved server-side and never exposed to the agent. Agents are identified by the capability **Scope** `context_id,agent_id,user_id,attachment_urls` and gated by a per-workspace authorized-agents allowlist.
 
 <CardGroup cols={3}>
   <Card title="Computer Vision" icon="image">
@@ -58,8 +58,15 @@ This connector is used by three different roles. Jump to the section that matche
 <Warning>
   Azure downloads the file itself: the connector only forwards the URL. Intranet hosts, `localhost` and anything behind a login or an `Authorization` header fail. Microsoft requires a [publicly accessible image URL](https://learn.microsoft.com/en-us/azure/ai-services/computer-vision/how-to/call-analyze-image-40) for Computer Vision, and for Document Intelligence a blob URL with a **SAS token** on a storage account open to public networks — never one behind a VNet or firewall ([FAQ](https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/faq)).
 
-  Use a signed URL (SAS, S3 pre-signed) for private files, or `sourceType: base64` on `document`. The `image` tool has **no base64 mode**, so an unreachable image must first be made reachable.
+  Use a signed URL (SAS, S3 pre-signed) for private files, or `sourceType: base64` on `document`. The `image` tool has **no base64 mode**.
 </Warning>
+
+Files stored on Prisme.ai (URLs containing `/v2/files/`, such as chat uploads) are handled for you: the connector creates a short-lived share link for the file and hands that link to Azure. When Azure still cannot reach your file URLs (for example on a self-hosted or network-restricted Prisme.ai file storage), turn on one of the two app instance options so the connector downloads the file itself:
+
+- **Download images before sending them to Computer Vision** (`forceImageOcrPreDownload`): the connector downloads the image and sends its raw bytes to Computer Vision.
+- **Send documents to Document Intelligence as base64** (`forceDocumentIntelligenceBase64`): the connector downloads the document and sends its base64 content.
+
+Both options are off by default and cost one extra download per call.
 
 <Accordion title="Platform admin (Governance): one-time platform setup" icon="shield-halved">
   **Goal:** Azure OCR is a **per-workspace** connector: each workspace pastes its own Azure endpoints and API keys in the connector's configuration app (see the *Workspace builder* tab), so there is **no platform-wide credential to provision** and **no central OAuth client**.
@@ -80,10 +87,10 @@ This connector is used by three different roles. Jump to the section that matche
       Set the capability's MCP server URL to the **MCP Endpoint** of the workspace running the connector, and set its **Scope** to:
 
       ```text
-      context_id,agent_id,user_id
+      context_id,agent_id,user_id,attachment_urls
       ```
 
-      The `agent_id` in the scope is what lets the connector identify and authorize the calling agent.
+      The `agent_id` in the scope is what lets the connector identify and authorize the calling agent. `attachment_urls` injects the URLs of files the user uploaded in the chat, so OCR reads the real file.
     </Step>
     <Step title="Make it available to agent builders">
       Once created, the capability appears in the capability picker for agent builders in your organization. Access to the catalog follows your organization's existing roles; there is **no per-capability role grant** for this tenant-context connector.
@@ -124,10 +131,10 @@ This connector is used by three different roles. Jump to the section that matche
         In your agent, add a capability pointing at **your workspace's MCP Endpoint** URL, and set its **Scope** to:
 
         ```text
-        context_id,agent_id,user_id
+        context_id,agent_id,user_id,attachment_urls
         ```
 
-        The `agent_id` is what lets the connector identify and authorize your agent; without it, every call is rejected with an explicit "agent could not be identified" message.
+        The `agent_id` is what lets the connector identify and authorize your agent; without it, every call is rejected with an explicit "agent could not be identified" message. `attachment_urls` injects the URLs of files the user uploaded in the chat: when present, the connector analyzes the first uploaded file instead of the `source` the agent passed. The **Install capability** button sets this Scope for you.
       </Step>
       <Step title="Brief the agent">
         Tell the agent the tools exist and when to use each (see *Brief the agent in its system prompt* below).
@@ -257,8 +264,10 @@ This connector is used by three different roles. Jump to the section that matche
     | Field | Description |
     |-------|-------------|
     | **Configuration app** | Auto-populated on install; open this link to set the per-service Azure credentials (Computer Vision and/or Document Intelligence endpoint + API key) and manage the authorized-agents allowlist. |
+    | **Download images before sending them to Computer Vision** | Off by default. Turn on when Azure cannot reach your image URLs: the connector downloads the image and sends its bytes. |
+    | **Send documents to Document Intelligence as base64** | Off by default. Turn on when Azure cannot reach your document URLs: the connector downloads the document and sends its base64 content. |
 
-    The configuration app drives everything; the app instance itself has no per-field credential form. Credentials are stored as a workspace secret (`azureOcrAuth`) shaped as `{ computervision: { endpoint, apiKey }, documentIntelligence: { endpoint, apiKey } }`, and the allowlist as a second secret (`azureOcrAuthorizedAgents`). Both are resolved server-side at call time.
+    The configuration app manages the credentials and the allowlist; the app instance itself has no credential field. The credentials are stored as four workspace secrets (`azureOcrComputerVisionEndpoint`, `azureOcrComputerVisionApiKey`, `azureOcrDocumentIntelligenceEndpoint`, `azureOcrDocumentIntelligenceApiKey`), and the allowlist as a fifth secret (`azureOcrAuthorizedAgents`: comma-separated agent IDs, or `*` for all agents). The installation creates these secrets empty; all of them are resolved server-side at call time.
 
     This connector uses a single auth mode:
 
@@ -279,6 +288,7 @@ This connector is used by three different roles. Jump to the section that matche
     | Instruction | Description | Returns |
     |-------------|-------------|---------|
     | `analyzeImage` | Synchronous OCR and visual analysis of an image by **publicly accessible** URL (`source`). `features` selects analysis (default `Read`; also `Caption`, `Tags`, `Objects`, `People`); `language` is a hint. | Raw Azure Image Analysis body: `{ readResult, captionResult, tagsResult, objectsResult, peopleResult }` (subset per requested features) |
+    | `analyzeImageBinary` | Same parameters as `analyzeImage`, but the connector downloads the image itself and sends its bytes to Computer Vision. Use it when Azure cannot download the `source` URL. | Same as `analyzeImage` |
 
     ### Document Intelligence
 
@@ -381,12 +391,12 @@ Both operations return a structured error payload (and emit an `error` event) in
 ### Common Issues
 
 - **"This agent is not authorized to use this connector"**: The calling agent is not in the allowlist. Open the configuration app → **Authorized agents** → tick this agent (or enable **Allow all agents**) and Save. The **Install capability** button does this for you.
-- **"The calling agent could not be identified"**: The MCP capability *Scope* does not declare `agent_id`, so Agent Creator never injects the agent identity. Set the Scope to `context_id,agent_id,user_id` on the capability, then allow the agent in the config app.
+- **"The calling agent could not be identified"**: The MCP capability *Scope* does not declare `agent_id`, so Agent Creator never injects the agent identity. Set the Scope to `context_id,agent_id,user_id,attachment_urls` on the capability, then allow the agent in the config app.
 - **`ConfigurationError` ("… is not configured")**: The targeted service has no endpoint or API key in the connector configuration. Each workspace must paste its own Azure endpoint and key in the config app; there is no platform-level credential to fall back on. Configure only the service(s) you call.
 - **`Unauthorized` (401, invalid key)**: Azure rejected the key. Regenerate or copy a current key from the resource's **Keys and Endpoint** page, and confirm it matches the service you are calling (Computer Vision keys do not work on Document Intelligence and vice versa).
 - **`Forbidden` (403, API not enabled)**: The key is valid but the resource does not expose the requested API. Confirm the resource type (a Document Intelligence key cannot serve Image Analysis) and that the feature is enabled on the Azure resource.
 - **`NetworkError` / `NotFound` (404, bad endpoint)**: Almost always a malformed endpoint. Store the **hostname only** (no `https://`, no path); the connector strips a leading scheme and trailing slash but cannot recover a wrong host.
-- **Azure cannot download the `source` URL**: a URL that works in your browser is not necessarily one Azure can reach. Symptom: a 4xx in `details.body`, e.g. `InvalidRequest - Image URL is badly formatted or not accessible`. Check it needs no authentication, is not on an intranet, and — for blob storage — carries an unexpired SAS token on a publicly reachable account. For documents, `sourceType: base64` sidesteps it.
+- **Azure cannot download the `source` URL**: a URL that works in your browser is not necessarily one Azure can reach. Symptom: a 4xx in `details.body`, e.g. `InvalidRequest - Image URL is badly formatted or not accessible`. Check it needs no authentication, is not on an intranet, and, for blob storage, carries an unexpired SAS token on a publicly reachable account. For documents, `sourceType: base64` sidesteps it. When the files come from your own Prisme.ai file storage and Azure cannot reach it, turn on **Download images before sending them to Computer Vision** or **Send documents to Document Intelligence as base64** in the app instance configuration.
 - **`Timeout` on `document`**: Document Intelligence is asynchronous: the connector submits the document, then polls for up to 60s. Long or heavy PDFs can exceed this limit. Reduce `pages`, switch to the lighter `prebuilt-read` model, or split the document upstream.
 - **Service-specific gotcha**: `image` is synchronous and `document` is an async submit-and-poll cycle handled internally; both return their error payload instead of raising. After a DSUL call, always branch on `{{result.error}}`; a failed extraction is a normal value, not an exception, so a missing check silently passes the error object downstream.
 

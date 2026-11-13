@@ -11,6 +11,8 @@ This page gathers, release by release, what to check before upgrading Prisme.ai.
 
 | Version | What to check |
 |---|---|
+| [v27.10.0](#v27-10-0) | **Actions:** Upgrade Helm `prismeai-apps` `0.9.1` and `prismeai-core` `1.13.0`; Move the `prismeai-functions` `resources` to `node.resources` and `python.resources` (the upgrade fails until then); Remove `--max-old-space-size` from the functions `NODE_OPTIONS` and `nodejsOldSpaceSize` (the upgrade fails until then); Check that your nodes and quotas fit the larger functions pod; Point Python log queries and `kubectl set image` to the `python` container; Set `allow_internal_url_targets` for MCP servers on a private network; Upgrade the API gateway and `prismeai-core` `1.13.0` together; Check the join rules simulation before re-evaluating members; Set `CRAWLER_RELIABILITY_MODE=legacy` to keep the previous crawler behaviour<br />**Breaking:** Node and Python functions run in two containers; The functions pod requests more memory and CPU; Each JavaScript worker is capped again; A Python function running out of memory fails with `MemoryLimitExceeded`; The capabilities catalog refuses private MCP addresses; Re-evaluating join rules applies the default role; Only platform administrators register workspaces; Only knowledge base admins take over a connection; The crawler webhook only accepts the crawler's identity; The crawler runs in full reliability mode; A platform pull reimports only changed workspaces |
+| [v27.9.1](#v27-9-1) | **Actions:** Check the organizations' `domains` before upgrading; Set `global.apiUrl` and `global.internalApiUrl` in the `prismeai-apps` values; Check that the crawler's webhook URLs do not redirect; Move a Brave Search allowlist into your own config; Set an expiration on API key calls that relied on **Never**; Replace `constructor`-based type checks in automations<br />**Breaking:** Organization API keys always expire; `__proto__`, `constructor` and `prototype` are refused in variable names; Brave Search no longer filters results by default; Crawler webhooks follow a single redirect to the platform only; A rights-protected PDF is no longer indexed as its wrapper page; An unsigned knowledge base creation ignores `agent_id` |
 | [v27.9.0](#v27-9-0) | **Actions:** Grant `account:access-tokens:use` and `account:demo-mode:use` to custom and edited roles; Add `agent-evaluations` to the LLM Gateway `trusted_source_workspaces`; Run *Update from catalogue* on the Models page; Decide whether to keep the browser dictation fallback, on by default; Add `data-lang="en"` to embedded chats that must stay in English; Let the `x-prismeai-org-slug` header through your WAF, ingress or proxy<br />**Breaking:** Personal access tokens and demo mode are gated by role permissions; The legacy `/v1/files` and `/v1/vector_stores` storage routes are removed; Without a transcription model, dictated audio goes to the browser's speech service; The embedded chat follows the visitor's language; The web app sends `x-prismeai-org-slug` on every request |
 | [v27.8.0](#v27-8-0) | **Actions:** Grant the `apikeys` permissions to custom and edited roles; Create the Agent Evaluations organization API key (`AGENT_FACTORY_API_KEY`); Make refusal-reason clients read `public_rejection_reason`; Split documents over 10,000 chunks, or tune `max_chunks_per_document`<br />**Breaking:** Managing API keys moved to dedicated `apikeys` permissions; A document over 10,000 chunks fails to index; `rejection_reason` is empty for most readers; Stalled or nightly evaluation runs need an organization API key; Access to knowledge bases and canvases is tighter |
 | [v27.7.3](#v27-7-3) | **Actions:** Set `supports_forced_tool_choice: false` on the models that reject it; Reconfigure the Tableau, ServiceNow and SonarQube instances; Grant Use Audio Transcriptions to custom roles; Add your Git server to `NO_PROXY` if needed; Upgrade Redis to 6.2+, or set `?protocol=2` on the crawler<br />**Breaking:** Tableau, ServiceNow and SonarQube agents stop working until reconfigured; Dictation needs a role permission; Git goes through `HTTPS_PROXY`; The crawler refuses Redis older than 6.0 |
@@ -26,6 +28,63 @@ This page gathers, release by release, what to check before upgrading Prisme.ai.
 | [v25.11.171950](#v25-11-171950) | **Breaking:** The `${date}` prompt variable only holds the date |
 | [v25.11.061024](#v25-11-061024) | **Actions:** Update AI Knowledge agents to the new recommended default prompt |
 | [v25.10.161126](#v25-10-161126) | **Breaking:** Collections run on the new ORM; some behaviours change |
+
+<Update label="v27.10.0" description="Actions and breaking changes">
+
+<Note>
+**Actions to take**
+
+1. **Size the two functions containers.** Helm `prismeai-apps` `0.9.1` runs the functions in two containers. In the `prismeai-functions` values, replace `resources` by `node.resources` (NodeJS and the JavaScript functions) and `python.resources` (the Python functions). **While your values still set `resources`, the chart fails to render and `helm upgrade` stops before applying anything**, so the running version keeps serving. Without either block, the chart applies the Balanced values: size `python` on the Python functions you actually run. See [Kubernetes resources → Functions sizing](/self-hosting/kubernetes/resources#functions-sizing).
+2. **Remove the NodeJS heap limit of the functions.** With `prismeai-apps` `0.9.1`, remove `nodejsOldSpaceSize`, and `--max-old-space-size` from a `NODE_OPTIONS` set in the functions `env`: **while either is set, the chart fails to render**. This limit applied to the whole process overrides the one of each JavaScript worker (`NODE_WORKER_MAX_OLD_GENERATION_SIZE_MB`, 100 MB by default), which then could grow up to the whole heap. The Functions API itself runs with NodeJS's default.
+3. **Check that the functions pod still fits.** Its total requests and limits grow (see below): check your nodes, `ResourceQuota` and HPA maximum before upgrading.
+4. **Update your tooling.** The Python logs come from the `python` container (`{container="python"}` in Loki), no longer from the functions container. `kubectl set image` must update both containers, or Node and Python run different versions.
+5. **Self-hosted: MCP servers on a private network.** The capabilities catalog no longer queries MCP servers on private or internal addresses. If yours are on a private network, set the Capabilities secret `allow_internal_url_targets` to `true`. See [Capabilities → Adding an MCP server](/products/ai-governance/capabilities#adding-an-mcp-server).
+6. **Self-hosted: upgrade the API gateway and Helm `prismeai-core` `1.13.0` together.** The crawler webhook only accepts the crawler's platform identity: `prismeai-core` `1.13.0` declares it to the API gateway (`PLATFORM_SERVICE_ACCOUNTS`), and `prismeai-apps` `0.8.0` and later mount its token in the crawler.
+7. **Join rules.** Before re-evaluating existing members, check the simulation: see the breaking change below. See [Identity & Access → Re-evaluating members at login](/products/ai-governance/identity-access#re-evaluating-members-at-login).
+8. **Self-hosted: crawler reliability mode.** To keep the previous crawler and search engine behaviour, set `CRAWLER_RELIABILITY_MODE=legacy`. See [Crawler & Search Engine → Reliability mode](/self-hosting/entreprise/crawler-searchengine#reliability-mode).
+</Note>
+
+**Breaking changes**
+
+- **Node and Python functions run in two containers.** From Helm `prismeai-apps` `0.9.1`, the `prismeai-functions` pod runs a `node` container (the Functions API and the JavaScript functions) and a `python` container (the Python functions), from the same image, each with its own memory limit and liveness probe. A Python function exhausting its container's memory no longer restarts NodeJS: only the `python` container restarts, while the JavaScript functions and the services relying on them keep running. NodeJS still calls Python on `localhost`, and both share the functions volume.
+- **The functions pod requests more memory and CPU.** With the recommended values, Balanced goes from 1.5Gi requested and a 2Gi limit to 1.7Gi and 2.7Gi, with the same 400m of CPU; Performance goes from 1500Mi, a 3Gi limit and 1500m to 2Gi, 4Gi and 2000m.
+- **Each JavaScript worker is capped again.** Helm `prismeai-apps` `0.9.1` no longer sets `--max-old-space-size` on the functions NodeJS process, which overrode the 100 MB limit of each JavaScript worker (`NODE_WORKER_MAX_OLD_GENERATION_SIZE_MB`): a JavaScript function exceeding it now fails instead of growing up to the whole heap. Raise `NODE_WORKER_MAX_OLD_GENERATION_SIZE_MB` if your functions need more.
+- **A Python function running out of memory fails with `MemoryLimitExceeded`.** Python functions are kept below 90 % of their container's memory limit: a function allocating beyond what is left fails alone, instead of making the container restart. numpy uses at most 4 threads per Python process (`KERNEL_BLAS_THREADS`). See [Python Memory Management](/self-hosting/entreprise/functions#python-memory-management).
+- **The capabilities catalog refuses MCP servers on private or internal addresses**, unless the Capabilities secret `allow_internal_url_targets` is `true`.
+- **Re-evaluating join rules applies the organization's default role** when a rule sets none, and only removes the groups a rule gave.
+- **Only platform administrators can register a workspace** or rename a registered one. Workspaces already registered stay registered.
+- **Only the admins of a knowledge base can take over a shared connector connection.**
+- **The crawler webhook only accepts the crawler's platform identity.** An API gateway of this release with a `prismeai-core` chart older than `1.13.0` makes webhook deliveries fail.
+- **The crawler and the search engine run in full reliability mode by default**, for more stable document parsing. `CRAWLER_RELIABILITY_MODE=legacy` restores the previous behaviour.
+- **A platform pull reimports a workspace only when its content changed.** Bumping its version name alone no longer reimports it: use the force re-import option instead.
+
+</Update>
+
+<Update label="v27.9.1" description="Actions and breaking changes">
+
+<Note>
+**Actions to take**
+
+1. **Check the organizations' `domains` before upgrading.** `domains` now holds the console domains of an organization, which decide the SSO buttons and branding of the sign-in page, and only a super admin can change it. An organization holding anything else there would lose its SSO buttons on the main console. Both lists must be empty, or hold console domains only:
+   - MongoDB: `db.orgs.find({domains: {$exists: true, $not: {$size: 0}}}, {slug: 1, domains: 1})`
+   - PostgreSQL: `SELECT slug, domains FROM orgs WHERE cardinality(domains) > 0;`
+2. **Self-hosted: set `global.apiUrl` and `global.internalApiUrl`** in the `prismeai-apps` values (chart `0.8.0`), which now requires them. The chart mounts a platform service account token in the crawler (`global.platformServiceAccount.enabled`, on by default). If you override the crawler's `volumes` or `volumeMounts`, check that the token mount is still there.
+3. **Self-hosted: check the crawler's webhook URLs.** A webhook now follows a single 307 or 308 redirect to the platform's own origins only; any other redirect is logged as `Webhook URL redirects, fix the platform's apiUrl` and not delivered.
+4. **Brave Search allowlist.** If your instance relied on the list of sites the Brave Search connector restricted results to by default, set it in your own `tools-search-brave` config and exclude `index` from the pull, so that updates do not overwrite it.
+5. **API key integrations.** Send an `expiresAt` when you create an organization API key or rotate an expired one; to stop a key, disable it instead of setting a past date.
+6. **Automations.** Replace type checks based on `{{x.constructor.name}}` with `isObject()`, `isNumber()`, `isArray()` or `isString()`. See [Automations → Basic Operators](/products/ai-builder/automations#basic-operators).
+</Note>
+
+**Breaking changes**
+
+- **Organization API keys always expire.** The **Never** option is gone from the Agents, AI Governance and AI Collection forms, which default to one year. A `PATCH` with a past or impossible date answers `400` instead of silently killing the key, and rotating an expired key without a new `expiresAt` answers `400`. **Rotate** is greyed out on an expired key. See [Identity & Access → API Keys](/products/ai-governance/identity-access#api-keys).
+- **`__proto__`, `constructor` and `prototype` are refused in automation variable names**, and `{{x.constructor.name}}` resolves to nothing. An automation can no longer set a service account user id (`ServiceAccountSwitchError`).
+- **Brave Search no longer restricts results to a predefined list of sites by default.** The list shipped with the connector's default config is now empty, so a domain missing from it is found again.
+- **Crawler webhooks follow a single redirect, to the platform only.** A 301, 302 or 303, a second hop or a redirect to another origin is reported and not delivered. Webhooks carry the crawler's platform token only to the origins derived from `global.apiUrl` and `global.internalApiUrl`.
+- **A rights-protected PDF is no longer indexed as its wrapper page.** Office and PDF documents protected by Microsoft Purview are refused with `MipNotConfigured` until protected-document decryption is configured on the crawler, instead of a generic parsing error; a wrapper page already indexed stays until the document is decrypted, deleted or removed by hand. A password-protected Office file is refused with `MipPasswordProtected`, and a copy indexed at its URL is removed.
+- **An unsigned knowledge base creation ignores `agent_id`.** Only a signed call from Agent Factory can bind a new knowledge base to an agent; otherwise the base belongs to the caller. `owner_org_slug` is ignored outside that path. Conversation knowledge bases are now created in the agent's organization.
+
+</Update>
 
 <Update label="v27.9.0" description="Actions and breaking changes">
 

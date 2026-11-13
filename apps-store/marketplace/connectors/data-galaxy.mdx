@@ -14,7 +14,7 @@ description: 'Read and write the DataGalaxy data catalog from Agent Creator agen
 
 The DataGalaxy app exposes the [DataGalaxy](https://www.datagalaxy.com) data catalog API. It can be consumed two ways: as a remote MCP server that **Agent Creator** agents call as tools, or as a Builder app whose instructions you call directly from DSUL. It covers the full catalog (dictionary with sources, containers, structures and fields, glossary, usages, data processings) plus links, comments and tasks, and a global search across every object.
 
-Authentication is a single **DataGalaxy Personal Access Token (PAT) or integration token** stored in the workspace configuration: the connector exchanges it server-side for a short-lived access token. The credential is never exposed to the agent; agents are identified by the capability **Scope** `context_id,agent_id,user_id` and the connector resolves the token from its own app configuration.
+It runs in the **tenant app-instance context**: it resolves the installing workspace's own DataGalaxy credential. Authentication is a single **DataGalaxy integration token or personal access token (PAT)**, set in the connector's **Configuration app** and stored as a workspace secret: the connector exchanges it server-side for a short-lived access token. The credential is never exposed to the agent. Agents are identified by the capability **Scope** `context_id,agent_id,user_id` and gated by a per-workspace authorized-agents allowlist.
 
 <CardGroup cols={3}>
   <Card title="Catalog dictionary" icon="book">
@@ -52,10 +52,14 @@ This connector is used by three different roles. Jump to the section that matche
 - The token's user must hold the DataGalaxy roles needed for the operations you call (read for list/get, write for create/update/delete on the relevant workspace version).
 
 <Accordion title="Platform admin (Governance): one-time platform setup" icon="shield-halved">
-  **Goal:** DataGalaxy is a **per-workspace** connector: each workspace pastes its own DataGalaxy token in the app configuration (see the *Workspace builder* tab), so there is **no platform-wide credential to provision** and no central OAuth client.
+  **Goal:** DataGalaxy is a **per-workspace** connector: each workspace sets its own DataGalaxy token in the connector's **Configuration app** (see the *Workspace builder* tab), so there is **no platform-wide credential to provision** and no central OAuth client. The only optional platform task is to publish DataGalaxy as a reusable **capability** in your organization's Capabilities catalog.
 
   <Note>
-    There is no shared DataGalaxy credential. The PAT / integration token always lives in the consuming workspace's app configuration and is resolved server-side. A Governance capability you publish here points at a specific workspace's MCP endpoint; that workspace still owns the credential.
+    There is no shared DataGalaxy credential. The integration token and the authorized-agents allowlist always live in the consuming workspace's secrets and are resolved server-side. A capability you publish here points at a specific workspace's MCP endpoint; that workspace still owns the credential and the allowlist. Even after the capability is in the catalog, only the agents that workspace allowlists can call it.
+  </Note>
+
+  <Note>
+    **Easiest path: the Add to catalog button.** The configuration app (in the **MCP endpoint** section) has an **Add to catalog** button that registers the connector for the whole organization: it creates an `mcp` catalog entry pointing at this workspace's MCP endpoint with the *Scope* `context_id,agent_id,user_id` already set. If an entry already exists, it offers **Update catalog entry** instead. The button is shown only to organization owners and admins. The manual steps below remain for when you want to author the capability by hand.
   </Note>
 
   ## Declare the capability in AI Governance (optional)
@@ -79,7 +83,7 @@ This connector is used by three different roles. Jump to the section that matche
   </Steps>
 
   <Warning>
-    Declaring the capability makes the connector **available**; it does not provision any credential. This connector resolves a single DataGalaxy token from the consuming workspace's app configuration; there is **no OAuth auth-config JSON** to attach in Governance and **no per-user OAuth flow**.
+    Declaring the capability makes the connector **available**; it does not provision any credential and does not authorize a specific agent. Which agents may call the connector is gated per workspace by the **Authorized agents** allowlist in the configuration app (see the *Workspace builder* tab). There is **no OAuth auth-config JSON** to attach in Governance and **no per-user OAuth flow**.
   </Warning>
 </Accordion>
 
@@ -95,11 +99,14 @@ This connector is used by three different roles. Jump to the section that matche
       Before an agent can call the connector, a *Workspace builder* must have installed and configured the DataGalaxy app in a workspace (see the *Workspace builder* tab). Optionally, a *Platform admin* may have published a DataGalaxy capability in AI Governance (see the *Platform admin setup* accordion above).
     </Note>
 
-    The DataGalaxy credential is resolved server-side from the app configuration, never exposed to the agent. Your agent is identified by the `agent_id` that Agent Creator injects through the capability *Scope*.
+    This connector runs in the **tenant app-instance context**: your agent is identified by the `agent_id` that Agent Creator injects through the capability *Scope*, and that agent must appear in the connector's **Authorized agents** allowlist (managed in the configuration app). The DataGalaxy credential is resolved server-side, never exposed to the agent.
 
     <Steps>
       <Step title="Install and configure the connector in a workspace">
-        Follow the *Workspace builder* tab: install **DataGalaxy** in a workspace and provide the PAT / integration token and (optionally) the base URL.
+        Follow the *Workspace builder* tab: install **DataGalaxy** in your workspace, open its **Configuration app**, and paste your integration token (and the base URL if you are not on the default host).
+      </Step>
+      <Step title="Allowlist your agent">
+        In that workspace's configuration app, open **Authorized agents** and tick your agent (the **Install capability** button does this for you), or enable **Allow all agents**. The allowlist is empty at installation, so every agent is refused until you do this.
       </Step>
       <Step title="Add the MCP capability to your agent">
         In your agent, add a capability pointing at that workspace's **MCP Endpoint** URL, and set its **Scope** to:
@@ -108,7 +115,7 @@ This connector is used by three different roles. Jump to the section that matche
         context_id,agent_id,user_id
         ```
 
-        The `agent_id` is what lets the connector identify your agent.
+        The `agent_id` is what lets the connector identify and authorize your agent; without it, every call is rejected with an explicit "agent could not be identified" message.
       </Step>
       <Step title="Brief the agent">
         Tell the agent the tools exist and when to reach for them. Copy-pasteable starter:
@@ -122,7 +129,7 @@ This connector is used by three different roles. Jump to the section that matche
     </Steps>
 
     <Note>
-      **Legacy AI Knowledge agents** (no native MCP picker): add the connector under **Advanced > Tools > MCP** and paste the **MCP Endpoint** URL. The DataGalaxy token is still resolved server-side from the installed app configuration.
+      **Legacy AI Knowledge agents** (no native MCP picker): add the connector under **Advanced > Tools > MCP** and paste the **MCP Endpoint** URL. The agent still has to be allowlisted in the configuration app, and the DataGalaxy token is still resolved server-side.
     </Note>
 
     ## Available Tools
@@ -286,29 +293,30 @@ This connector is used by three different roles. Jump to the section that matche
   <Tab title="Workspace builder (DSUL)">
     ## Workspace builder
 
-    **Goal:** install the connector in a workspace, paste your DataGalaxy token, and call catalog operations from your automations.
+    **Goal:** install the connector in a workspace, configure the DataGalaxy token and the agent allowlist, and call catalog operations from your automations.
 
     ## Installation
 
     1. Go to **Apps** in your workspace
     2. Search for **DataGalaxy** and install it
-    3. Open the app instance configuration and fill in the **Authentication Token** (and the base URL if it differs from the default)
+    3. Open the **Configuration app** (the link auto-populated on install) to paste your integration token, set the base URL if needed, and allow the agents that may call the connector
+    4. Click **Save authentication**, then **Test connection**: a valid token shows `Connection OK`
 
     ## Configuration
 
     | Field | Description |
     |-------|-------------|
-    | **DataGalaxy API Base URL** | Base URL of the DataGalaxy API (default `https://api.datagalaxy.com`). |
-    | **Authentication Token** | DataGalaxy PAT or integration token, stored as a workspace secret. Exchanged server-side for a short-lived access token. |
-    | **MCP Endpoint** | Auto-populated on install: the URL of the MCP endpoint for this instance, used when wiring the connector into an agent (see the *Agent builder* tab). |
+    | **Configuration app** | Auto-populated on install. Open this link to set the DataGalaxy integration token and base URL, and manage the authorized-agents allowlist. |
 
-    The connector resolves its credential through the following order at call time:
+    The configuration app drives everything; the app instance itself has no per-field credential form. Opened directly instead of through this link, it shows `Missing context. Open this page from the connector configAppUrl.` From it you provide:
 
-    | Source | What you provide | Best for |
-    |--------|------------------|----------|
-    | Workspace configuration (default) | The **Authentication Token** in the app config | Standard setup: the token is exchanged server-side and cached |
-    | `configureDataGalaxy` session credential | A PAT (and optional base URL) stored in the session via the `configureDataGalaxy` instruction | Per-session override without changing the app config |
-    | `Authorization: Bearer` header | A caller-supplied access token (optional `x-datagalaxy-url` for the base URL) | Externally-minted / short-lived tokens |
+    | Auth mode | What you provide | Best for |
+    |-----------|------------------|----------|
+    | `apiKey` (only mode) | A DataGalaxy **Integration token** + optionally the **Base URL (optional)** (default `https://api.datagalaxy.com`) | All setups: the token is stored as a workspace secret, exchanged server-side for an access token valid for two hours, and cached |
+
+    <Note>
+      The token is stored in the workspace secret `dataGalaxyAuth` and the allowlist in `dataGalaxyAuthorizedAgents`; both are created empty at installation and managed by the configuration app. The **Authorized agents** allowlist gates which Agent Creator agents may call the MCP endpoint; see the *Agent builder* tab.
+    </Note>
 
     <Note>
       All IDs use DataGalaxy's DoubleUuid format and `versionId` refers to a workspace version id returned by `listVersions`.
@@ -534,11 +542,13 @@ A personal access token acts as the person who created it, with all their DataGa
 
 ### Common Issues
 
-**"DataGalaxy not configured"**: No token could be resolved. Complete the app install with a valid token, call `configureDataGalaxy` to store one in the session, or pass an `Authorization: Bearer` header.
+**"This agent is not authorized to use this connector"**: The calling agent is not in the allowlist. Open the configuration app, go to **Authorized agents**, tick this agent (or enable **Allow all agents**) and click **Save allowlist**.
 
-**"DataGalaxy credentials exchange failed"**: The provided PAT / integration token was rejected when exchanging it for an access token. Re-generate the token in DataGalaxy and re-paste it in the app config; confirm the base URL points at the right region.
+**"The calling agent could not be identified"**: The MCP capability *Scope* does not declare `agent_id`, so Agent Creator never injects the agent identity. Set the Scope to `context_id,agent_id,user_id` on the capability, then allow the agent in the configuration app.
 
-**"The calling agent could not be identified"**: The MCP capability *Scope* does not declare `agent_id`. Set the Scope to `context_id,agent_id,user_id` on the capability.
+**"DataGalaxy is not configured for this workspace"**: No token is set. Open the configuration app, paste the DataGalaxy integration token and, if needed, the base URL, then click **Save authentication**.
+
+**"DataGalaxy credentials exchange failed"**: The integration token was rejected when exchanging it for an access token. Generate a new token in DataGalaxy, paste it in the configuration app and click **Test connection**; confirm the base URL points at the right region.
 
 **`versionId` errors**: Most operations are scoped to a workspace version. Use the `catalog` tool's `listWorkspaces` then `listVersions` actions (or the `listWorkspaces` / `listVersions` instructions) to obtain a valid `versionId` before calling entity operations.
 
