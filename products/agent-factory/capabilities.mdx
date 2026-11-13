@@ -116,6 +116,30 @@ Common configuration options:
 | **Parameters** | Input fields the tool accepts |
 | **Authentication** | API keys or tokens for external services |
 
+### Choosing which tools of an MCP server the agent can use
+
+An MCP server often publishes more tools than an agent needs. Open the server's settings (gear icon): the **Tools** section lists every tool the server currently publishes, under the display name the server gives it when it has one (its technical name next to it), with its description and the hints the server gives about it: **Read-only**, **Destructive**, **Idempotent** (calling it again with the same arguments changes nothing more) or **External** (it reaches services outside the server). Turn a tool off to hide it from the agent: the model never sees it and cannot call it, it no longer appears in the chat's [tools picker](./user-first-tools), and the [tool permissions](./tool-permissions) show it greyed out as hidden, with a link back here. Whether the agent must ask before running the tools it can use is set there, in **Settings › Permissions**.
+
+<Frame caption="The agent builder sees the tools the organization blocked, and hides more for this agent: here every tool that reaches outside the helpdesk.">
+  <img src="/images/mcp-tool-selection/mcp-tools-builder.gif" alt="Adding the Helpdesk server to an agent, opening its Tools section with two tools blocked by the organization, turning External off, then the card showing two hidden tools" />
+</Frame>
+
+Above the list, one button per hint present shows how many of the tools carrying it are exposed. Click it to hide them all, for instance every **Destructive** tool; click it again to expose them all. A server that gives no hint has no buttons: these hints are the server's own description of its tools, not something the platform checks.
+
+**Expose new tools automatically** decides what happens when the server adds a tool later:
+
+| Setting | What is saved | A tool the server adds later |
+|---------|---------------|------------------------------|
+| On (default) | The tools you turned off | Is exposed |
+| Off | The tools you left on | Stays hidden until you turn it on |
+
+- Tools are matched by the name the server gives them. A tool named in the saved selection that the server no longer lists is shown under **Selected tools the server no longer lists**, where you can remove it.
+- When the organization restricted this server in the capability store, the tools it blocks are marked **Blocked by the organization** and cannot be turned on. See [AI Governance capabilities](/products/ai-governance/capabilities#limiting-the-tools-agents-can-use).
+- Click the reload icon (**Reload the tool list**) after the server changed.
+- The selection is part of the agent's draft: publish the agent for its users to get it.
+
+Through the API, the selection is the `tool_filter` field of the MCP entry, set with `PATCH /v1/agents/{agentId}/tools/{toolId}` (or when the entry is added). `{"mode": "deny", "tools": ["delete_records"]}` hides the listed tools, `{"mode": "allow", "tools": ["search", "get_record"]}` exposes only those, and `null` exposes everything.
+
 ### MCP servers with a self-signed certificate
 
 By default the platform validates a custom MCP server's TLS certificate and refuses to connect if it can't be verified against a trusted CA. For an **internal MCP server presenting a self-signed certificate**, enable **Allow self-signed certificate** in the MCP server's configuration to skip that check.
@@ -198,17 +222,22 @@ Depending on the agent profile, the following system tools are available:
 
 | Tool | Description | Available From |
 |------|-------------|---------------|
-| `memory` | Working memory (all profiles), session memory (workflow+), long-term memory (agent_full+) | All profiles |
-| `budget_get_remaining` | Check remaining token/cost budget | All profiles |
-| `knowledge_search` | Search the agent's configured knowledge sources | All profiles (when knowledge configured) |
+| `conversation_file_search` | Search the files uploaded in the conversation — see [Conversation file search](/products/agent-factory/knowledge-architecture#conversation-file-search-what-happens-when-a-user-uploads-a-file) | All profiles, from the turn a file is uploaded in the conversation |
+| `conversation_files` tools (`kb_ls`, `kb_cat`, `kb_grep`, …) | Read the conversation's files like a folder — see [Conversation file tools](/products/agent-factory/knowledge-architecture#conversation-file-tools) | All profiles, when **Conversation file tools** is on |
+| `get_artifact`, `patch_artifact` | Read back and edit a canvas, or read a large tool result stored as an artifact | All profiles |
+| `attach_file_to_conversation` | Attach a file returned by a tool to the conversation, as if the user had uploaded it | All profiles, once a tool returns files |
+| `search_mcp_registry`, `suggest_connectors` | List the agent's connectors and ask the user to connect one | All profiles, when a connector needs the user to sign in |
 | `todo_write` | Create and manage task lists, shown to the user as the agent's plan | Agent Light+ |
+| `human_ask_clarification` | Ask the user for clarification | Agent Light+ |
 | `activate_skill` | Activate a specialized skill for the current task | Agent Light+ |
+| `budget_get_remaining` | Check the remaining token, tool call and turn budget | Agent Full+ |
 | `planning_create_plan` | Create step-by-step plans | Agent Full+ |
 | `reflection_evaluate` | Self-evaluate progress and quality | Agent Full+ |
+| `memory_remember`, `memory_recall`, `memory_forget` | Store, search and delete long-term memories | Agent Full+ |
 | `human_request_approval` | Request human approval for actions | Agent Full+ |
-| `human_ask_clarification` | Ask the user for clarification | Agent Full+ |
-| `agent_delegate` | Delegate subtasks to other agents | Orchestrator |
-| `agent_list_available` | Discover available agents | Orchestrator |
+| `delegate_<sub-agent>` | Hand a subtask to that sub-agent — one tool per configured sub-agent | Any profile with sub-agents |
+
+Working and session memory are not tools: the platform feeds them into the context itself. Knowledge bases are not system tools either: each one you attach becomes its own search tool, on every profile. `simple` and `workflow` agents get none of the tools reserved to Agent Light and above. `todo_write` always brings `human_ask_clarification` with it, so an agent holding a plan can still pause to ask the user.
 
 ### Following the agent's plan
 
@@ -237,7 +266,7 @@ Full Agents and Orchestrators have access to **planning** and **reflection** cap
 These capabilities help agents handle complex, multi-step tasks more reliably. They're not available in simpler profiles because they add overhead that isn't needed for straightforward Q&A.
 
 <Note>
-**How agents think**: Full Agents and Orchestrators use a **reason-act cycle**. They reason about what to do, take an action (like calling a tool), observe the result, then reason again about what to do next. This loop continues until the task is complete or the budget limit is reached. Simpler profiles respond in a single pass without this iterative reasoning, which makes them faster but less capable of handling multi-step problems.
+**How agents think**: every profile uses the same **reason-act cycle**. The agent reasons about what to do, takes an action (like calling a tool), observes the result, then reasons again about what to do next. This loop continues until the task is complete or a budget limit is reached. What a higher profile adds is planning, reflection and the other built-in tools above, plus larger budgets.
 </Note>
 
 ## Best Practices
@@ -271,7 +300,7 @@ The catalog contains pre-built capabilities organized by category:
 | **Data** | Database queries, spreadsheet access |
 | **Productivity** | Calendar, task management |
 | **Development** | Code interpreter, GitHub |
-| **Search** | Web search, internal search |
+| **Search** | Web search, [Web Reader](./web-reader), internal search |
 
 <Note>
 Available capabilities depend on your organization's configuration. Contact your admin to enable additional integrations.
