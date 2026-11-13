@@ -45,7 +45,7 @@ The foundation is governed by design, and RBAC is how that governance reaches in
     Prisme.ai includes several built-in roles:
     
     - **Owner**: Created automatically for workspace creator, has full access
-    - **Editor**: Can create and modify content but limited administrative access
+    - **Editor**: Can create and modify content but limited administrative access. Holds no right on secure secrets
     - **Custom Roles**: Additional roles you define for specific needs
     
     <Info>
@@ -338,6 +338,8 @@ RBAC controls access to various resource types through subject and action combin
     - `create` / `update` : allows depositing a credential
     - `read` : allows replaying one, which only an automation taking on a role can do
 
+    The native editor role holds no right on this subject: a workspace grants it through a role of its own.
+
     Secure secrets hold credentials, so this subject is narrower than the others: values are resolved by the runtime through the `$secret:` references of the [secrets module](./module-secrets#runtime-api) and never handed back to a caller, whatever the rule says. What a rule must prove depends on who it applies to. See [Secure secrets](#secure-secrets) below.
   </Accordion>
 
@@ -437,6 +439,48 @@ Anything holding that role can read and overwrite every credential in the family
 </Warning>
 
 Two things remain out of reach whatever the role. Secrets of `scope: user` belong to a person, and a run without one is refused before permissions are even consulted. And `owner` cannot be assumed at all, so a developer has to declare a role that states what it opens rather than reaching for everything.
+
+### Roles of installed apps
+
+A workspace grants an installed app access to secrets through a role named `app:<source workspace id>:<role>`, whose rules name `app:<source workspace id>:` secrets. Nothing is read from the app's own security rules: a rule applies only once this workspace holds it, and changes only when this workspace changes it.
+
+These roles are normally written by [granting what the app asks for](./integrations#granting-what-an-app-asks-for), but they are ordinary rules of `security.yml`:
+
+```yaml
+authorizations:
+  roles:
+    'app:<source workspace id>:tokenResolver': {}
+  rules:
+    - role: 'app:<source workspace id>:tokenResolver'
+      action: [read, create, update, delete]
+      subject: secure_secrets
+      conditions:
+        name:
+          $regex: '^app:<source workspace id>:spnRefresh_'
+```
+
+- A rule carried by an `app:` role names an `app:<source workspace id>:` prefix: that app's own, or another app's, so that it shares that app's secrets. Any other name would match nothing, so it is refused.
+- A rule carried by no role cannot name `app:` secrets: on `default`, it would apply to every member.
+- Only the app named by the role can take it on. An automation of the workspace itself cannot assume an `app:` role, and the workspace cannot be shared with a member under one.
+- A rule held before these checks existed, and now refused, is kept as long as it is unchanged: saving the security returns a warning for it. Changing it, or adding it to another workspace by an import, is refused. Duplicating the workspace fails while it holds such a rule, and the error names the rule to fix: a copy holds no role yet to compare it with.
+- An `app:` role cannot carry `auth`: it would be given to every member it matches, or become an API key the app can no longer take on.
+
+**Sharing an app's secrets with another app.** Two apps working on the same account can share its tokens. Give the role of one a rule naming the prefix of the other, and the first app names that secret in full, `app:<other source workspace id>:<name>`:
+
+```yaml
+    - role: 'app:<source workspace id>:tokenResolver'
+      action: [read]
+      subject: secure_secrets
+      conditions:
+        name:
+          $regex: '^app:<other source workspace id>:spnRefresh_'
+```
+
+Without that rule, the first app gets `not_found` on the other's secrets. An app cannot ask for it in `requiredAuthorizations`, whose names are relative to its own secrets: the workspace writes it.
+
+What an app may ask for is declared by its publisher in `requiredAuthorizations`: see [Asking for authorizations](./integrations#asking-for-authorizations).
+
+**Granting and withdrawing.** Granting, and editing these roles in `security.yml`, require the `manage_security` permission: owners hold it, and a custom role can be given it. To withdraw what an app was granted, remove its `app:` role and the rules carrying it from `security.yml`, or uninstall the app: any uninstall withdraws them, unless another installed app still uses them, and keeps the app's secrets unless their purge is asked. See [Secrets stored by apps](./integrations#secrets-stored-by-apps). The app then gets `Unknown role` again, and a reinstalled app waits for an owner to grant it again.
 
 ## Securing Automations
 
