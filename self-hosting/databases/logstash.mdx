@@ -25,7 +25,52 @@ The two modes are exclusive: in Logstash mode, `prismeai-events` no longer write
 - Any other error status (`400`, `413` ...) is logged, and the whole batch (up to `EVENTS_BUFFER_HIGH_WATERMARK` events, 800 by default) is dropped without retry and counted by `events_persistence_dropped_total`. A proxy between `prismeai-events` and Logstash that limits the request size (1 MB by default with NGINX Ingress) and answers `413` therefore loses every event.
 - The `prismeai-events` readiness probe checks Elasticsearch/OpenSearch, not Logstash: monitor Logstash itself, and alert on the `events_persistence_requests_failed_total` metric as soon as you enable this mode.
 
+## Deploy Logstash with the Helm chart
+
+From version 1.14.0, the `prismeai-core` chart can deploy a Logstash already configured for the platform, and switch `prismeai-events` to it. It requires platform 27.10.0 or later: an older `prismeai-events` ignores the Logstash mode and keeps writing directly, without any error. With it, skip [Configure prismeai-events](#configure-prismeai-events) and [Configure Logstash](#configure-logstash).
+
+```yaml prismeai-core-values.yml
+global:
+  storage:
+    events:
+      logstash:
+        enabled: true
+```
+
+The chart then deploys:
+
+- a `<release>-prismeai-logstash` StatefulSet, with one volume per replica for the persistent queue and the dead letter queue;
+- the Prisme.ai pipeline, writing to the Elasticsearch or OpenSearch of `global.storage.events` (according to its `driver`) with the `prismeai-events` credentials;
+- basic auth on the http input, with credentials generated in the `<release>-logstash-http-auth` Secret and kept across upgrades. When Helm cannot read the cluster (`helm template`, GitOps), create that Secret yourself and set it in `global.storage.events.logstash.existingSecret` (`user` and `password` keys).
+
+Check these points before enabling it:
+
+- **Port**: `global.storage.events.url` needs an explicit port, even `443`, or the chart refuses to render. When the URL comes from `global.storage.events.existingSecret`, the chart cannot check it.
+- **OpenSearch**: the chart has no default image. Build one holding the `opensearch` output plugin, as in the OpenSearch tab of [Configure Logstash](#configure-logstash), and set it in `prismeai-logstash.image.repository`, plus `prismeai-logstash.imagePullSecretName` for a private registry. Without it, the chart refuses to render.
+- **Private CA**: Logstash ignores `global.extraCABundle` and verifies the Elasticsearch/OpenSearch certificate with the Java CAs. Set `global.storage.events.tlsCaFile`, e.g. `/etc/ssl/prismeai-extra-ca/ca-bundle.crt` with `global.extraCABundle`, even if `prismeai-events` works without it. This file then replaces the Java CAs: it must hold the Elasticsearch/OpenSearch one.
+- **Proxy**: `global.proxy` does not apply to the output towards Elasticsearch/OpenSearch. If it must go through a proxy, set `prismeai-logstash.output.proxy`.
+- **Least privileges**: give Logstash its own user (see [Least privileges](#least-privileges)) with `prismeai-logstash.output.existingSecret`, and only let `prismeai-events` reach the http input with `prismeai-logstash.networkPolicy.enabled: true`.
+
+To [add your own outputs](#add-your-own-outputs), create a ConfigMap holding your pipeline (for instance `siem.conf`) in the Logstash namespace, then declare it: the chart adds the `pipeline` output and the `pipelines.yml` entry.
+
+```yaml prismeai-core-values.yml
+prismeai-logstash:
+  extraPipelines:
+    - id: siem
+      configMap: siem-pipeline # Its .conf files start with: input { pipeline { address => "siem" } }
+      queueMaxBytes: 4gb # Default 1gb: add it to persistence.size
+  envFrom:
+    - secretRef:
+        name: siem-credentials
+```
+
+Setting `enabled` back to `false` switches `prismeai-events` back to direct writes and deletes the StatefulSet: events still in its persistent queue are not written. Check that the queue is empty first: `curl -s localhost:9600/_node/stats/pipelines/prismeai-events` in each Logstash pod must show `queue.events_count` at `0`. The volumes and the `<release>-logstash-http-auth` Secret remain: delete them by hand.
+
+`helm show readme prismeai/prismeai-core` lists every value of the chart's Logstash.
+
 ## Configure prismeai-events
+
+If you run Logstash yourself (Docker Compose, or Kubernetes without the chart's Logstash), configure both sides as follows.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
