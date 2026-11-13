@@ -10,7 +10,7 @@ The examples come from v27.10.0. Copy the structure, not the content.
 - Put the configuration in backticks at the end of the sentence: "(`EVENTS_STORAGE_WRITE_MODE`)".
 - Security: `- **<Product>:** Security improvements`, one line per product, in **Improvements**.
 - Order the sections as **Features**, **Improvements**, **Bugfixes**. Group a section's entries by product, roughly from the end-user surfaces to the infra.
-- Helm charts go at the end of **Improvements**: one bold parent bullet per chart, then one sub-bullet per version, newest first.
+- Every Helm release is listed at the end of **Improvements**, as in every previous release, with its chart name and version: one bold parent bullet per chart, then one sub-bullet per version, newest first. An action or breaking change about Helm always names the chart and the version too: Helm `prismeai-apps` `0.9.1`.
 
 ```
 - **Helm chart prismeai-core:**

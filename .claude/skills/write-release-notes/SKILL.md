@@ -15,7 +15,7 @@ Exact formats and templates: [references/formats.md](references/formats.md). For
 - **Prepare, then wait for the go.** Until the operator says the version is **live in prod**, only prepare: draft notes, list of docs MRs to merge. Do not merge release docs MRs or push notes to `dev` or `main` before that. `dev` is deployed to a members-only integration site, and `main` is public.
 - **The repository is public.** Never write internal ticket numbers (`#1234`, `(Internal Ticket #N)`), customer names or confidential details in branches, commits, MR text or pages. The release tool's `[…]` and ticket mentions must go.
 - **Security fixes stay vague.** Write one `- **<Product>:** Security improvements` line per product. Never describe the fix, even when the MR lists a breaking change. A security MR's behaviour change is announced in detail only when its author says so, after the fix is deployed everywhere.
-- **Always name Helm charts with their version** wherever an action, a breaking change or an infra item depends on one: "upgrade the API gateway and Helm `prismeai-core` `1.13.0` together", never "the Helm charts of this release". Customers need to know which infra changes go with which release. See [Helm charts](#5-helm-charts).
+- **Helm: always the chart name and its version.** Every Helm-related action or breaking change cites its chart and version: "upgrade the API gateway and Helm `prismeai-core` `1.13.0` together", never "the Helm charts of this release". Every Helm release is listed with its chart name and version at the end of **Improvements**. Customers need to know which infra changes go with which release, and support tickets have come from this. See [Helm charts](#5-helm-charts).
 - **Missing docs are not our job.** Merge the docs MRs that exist for the release. Do not write docs nobody wrote, and do not hold the release for them: note the gap to the operator.
 - **Ignore draft MRs and open infra MRs** (prisme.ai-infra charts). Do not merge them.
 - **Never force-push someone else's branch**, and never rewrite `dev` or `main` history.
@@ -77,7 +77,18 @@ Pushes and merges go through the **Prismy release bot**: the token is `GITLAB_TO
 
 For every chart a release requires, give the **version to install**, which is the latest fix (`prismeai-apps` `0.9.1`, not `0.9.0` when `0.9.1` fixes it). Check it in the history of `helm-charts/<chart>/Chart.yaml` in `gogowego-devsecops/dev/prisme.ai-infra` (branch `master`).
 
-- **Name the chart in every place that depends on it**: the Warning box, the breaking-changes table row, its actions and breaking bullets, and the chart list.
+Two rules apply to every release, with no exception.
+
+1. **Every Helm-related action or breaking change names the chart and its version.** This applies to every action ("Upgrade Helm `prismeai-apps` `0.9.1` and `prismeai-core` `1.13.0`", "In the values of `prismeai-apps` `0.9.1`, …") and every breaking change ("From Helm `prismeai-apps` `0.9.1`, …"), in all four places:
+   - the Warning box of What's New;
+   - the breaking-changes table row;
+   - its numbered actions;
+   - its breaking bullets.
+
+   Write "the chart", "the Helm charts of this release" or a value without its chart nowhere. Before publishing, search the release's text for `Helm`, `chart` and `values`, and check that each occurrence carries a chart name and a version.
+2. **Every Helm release appears in the chart list with its name and version.** The list is at the end of **Improvements**, as in every previous release: one `- **Helm chart <name>:**` parent bullet per chart, then a `` - `<version>`: <what it changes> `` sub-bullet per version, newest first. The same list goes in the plain-text changelog.
+
+Also:
 - **A chart the release makes mandatory goes in that release's chart list**, even if it was tagged earlier and no earlier note named it.
 - **A chart MR still open is not released.** Do not announce its values. If a merged page documents them, say on that page that no released chart has them yet.
 
