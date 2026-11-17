@@ -253,7 +253,7 @@ https://graph.microsoft.com/User.Read
     |------|-------------|
     | `sites` | SharePoint sites discovery. Actions: `search`, `get`, `getRoot`, `listSubsites`. |
     | `drives` | Document libraries (drives) of sites and OneDrive. Actions: `listForSite`, `getSiteDefault`, `get`, `getMine`, `listMine`. |
-    | `items` | Files & folders (driveItems): browse, read text files, offer any other file for attachment to the conversation. Actions: `listMyRootChildren`, `listMyChildrenByPath`, `listChildren`, `listRootChildren`, `changes`, `get`, `getContent`, `attachToChat`, `createFolder`, `update`, `delete`, `copy`, `thumbnails`, `versions`. |
+    | `items` | Files & folders (driveItems): browse, read text files, offer any other file for attachment to the conversation. Actions: `listMyRootChildren`, `listMyChildrenByPath`, `listChildren`, `listRootChildren`, `changes`, `get`, `sensitivityLabels`, `getContent`, `attachToChat`, `createFolder`, `update`, `delete`, `copy`, `thumbnails`, `versions`. |
     | `search` | Microsoft Search across SharePoint / OneDrive. Action: `query`. |
     | `permissions` | Sharing & permissions on driveItems (access-aware RAG). Actions: `list`, `get`, `invite`, `createLink`, `delete`. |
     | `lists` | SharePoint lists and list items. Actions: `listForSite`, `get`, `listItems`, `getItem`, `createItem`, `updateItemFields`, `deleteItem`. |
@@ -290,7 +290,8 @@ https://graph.microsoft.com/User.Read
     | `action` | Yes | One of `search`, `get`, `getRoot`, `listSubsites`. |
     | `siteId` | For get/listSubsites | SharePoint site id (`hostname,siteCollectionId,siteId`). |
     | `search` | For search | Keyword to match sites; use `*` to list all. |
-    | `top` / `select` | No | OData `$top` / `$select`. |
+    | `select` | No | For `get`: site properties to return, for example `displayName,webUrl`. |
+    | `top` | No | Maximum number of sites returned by `search`. |
 
     ### drives
 
@@ -309,7 +310,7 @@ https://graph.microsoft.com/User.Read
     | `action` | Yes | One of `listForSite`, `getSiteDefault`, `get`, `getMine`, `listMine`. |
     | `siteId` | For listForSite/getSiteDefault | SharePoint site id. |
     | `driveId` | For get | Drive (document library) id. |
-    | `select` | No | OData `$select`. |
+    | `select` | No | For `listForSite`: drive properties to return, for example `id,name,webUrl`. |
 
     ### items
 
@@ -327,13 +328,28 @@ https://graph.microsoft.com/User.Read
 
     | Parameter | Required | Description |
     |-----------|----------|-------------|
-    | `action` | Yes | One of `listMyRootChildren`, `listMyChildrenByPath`, `listChildren`, `listRootChildren`, `changes`, `get`, `getContent`, `attachToChat`, `createFolder`, `update`, `delete`, `copy`, `thumbnails`, `versions`. |
+    | `action` | Yes | One of `listMyRootChildren`, `listMyChildrenByPath`, `listChildren`, `listRootChildren`, `changes`, `get`, `sensitivityLabels`, `getContent`, `attachToChat`, `createFolder`, `update`, `delete`, `copy`, `thumbnails`, `versions`. |
     | `driveId` | All actions except `listMyRootChildren`, `listMyChildrenByPath`, and `attachToChat` by `path` | Drive id. |
-    | `itemId` | For get/getContent/attachToChat/update/delete/copy/thumbnails/versions/listChildren | DriveItem id. |
+    | `itemId` | For get/sensitivityLabels/getContent/attachToChat/update/delete/copy/thumbnails/versions/listChildren | DriveItem id. |
     | `path` | For listMyChildrenByPath; optional for attachToChat | Path in the signed-in user's own OneDrive, without a leading slash (for example `Documents/Reports`). OAuth modes only. |
     | `parentItemId` | For createFolder | Parent folder item id. |
-    | `top` / `select` / `orderby` / `expand` / `skiptoken` | No | OData query options and pagination. |
+    | `expand` | No | Related data returned with the item. For `get`: `children` (folders only), `listItem` or `listItem($expand=fields)`, `permissions`, `thumbnails`, `versions`. For `listChildren`, `listRootChildren`, `listMyRootChildren` and `listMyChildrenByPath`: `thumbnails`, `listItem` or `listItem($expand=fields)`. Several values are comma-separated. |
+    | `select` | No | DriveItem properties to return, for example `id,name,size,webUrl,lastModifiedDateTime,parentReference`. There is no author, tags or sensitivity label property: use `createdBy` / `lastModifiedBy`, `expand=listItem($expand=fields)` for SharePoint columns, and the `sensitivityLabels` action for labels. |
+    | `orderby` | No | For `listChildren`, `listRootChildren`, `listMyRootChildren` and `listMyChildrenByPath`: `name` or `lastModifiedDateTime`, optionally followed by ` desc`. OneDrive for Business and SharePoint accept no other sort (sorting by `size` returns `501 notSupported`). |
+    | `top` / `skiptoken` | No | Page size and pagination token. |
     | `body` | For createFolder/update/copy | JSON body, e.g. `createFolder` → `{ name, folder: {}, "@microsoft.graph.conflictBehavior" }`; `copy` → `{ parentReference, name }`. |
+
+    When Microsoft Graph refuses a query value that the call sent (an unknown `expand` or `select` value, an unsupported sort or filter), the error returned to the agent lists the values that action accepts, so the agent can correct its call instead of guessing again. This applies to `get`, `changes`, the four listing actions above, and the `lists`, `sites`, `drives` and `directory` actions that take these parameters.
+
+    ### items: checking a file's sensitivity label
+
+    The `sensitivityLabels` action returns the Microsoft Purview sensitivity labels applied to a file (`driveId` + `itemId`). An empty `labels` list means the file carries no label. Each label comes with its `sensitivityLabelId` and how it was applied (`assignmentMethod`); the label's display name is not resolved. It needs no permission beyond the ones the connector already requests (`Files.Read.All` or `Sites.Read.All`). Microsoft supports it only for file types that can carry a sensitivity label.
+
+    | Error | Meaning |
+    |-------|---------|
+    | 423 `fileDoubleKeyEncrypted` | The file is encrypted with double key encryption: it is protected, and its labels cannot be read. |
+    | 423 `fileDecryptionNotSupported` | Microsoft cannot read this file's labels. |
+    | 423 `fileDecryptionDeferred` | Microsoft has not read the labels yet: try again later. |
 
     ### items: reading a file's content
 
@@ -377,8 +393,10 @@ https://graph.microsoft.com/User.Read
     | `siteId` | Yes | SharePoint site id. |
     | `listId` | For get/listItems/getItem/createItem/updateItemFields/deleteItem | SharePoint list id. |
     | `itemId` | For getItem/updateItemFields/deleteItem | List item id. |
-    | `expand` | No | OData `$expand`; use `fields` to get column values. |
-    | `select` / `top` / `filter` | No | OData query options. |
+    | `expand` | No | For `listItems` / `getItem`: `fields` (column values), `fields($select=Title,Status)`, `driveItem` (document libraries), and `versions` for `getItem`. For `listForSite` / `get`: `columns`, `contentTypes`, `items` or `items($expand=fields)`, `drive` (document libraries). |
+    | `filter` | No | For `listItems`: a condition on a column through `fields/<InternalName>`, for example `fields/Status eq 'Done'`. Operators: `eq`, `ne`, `lt`, `gt`, `le`, `ge`, `startswith`. On a large list, SharePoint can refuse a filter on a column that is not indexed: list with `expand=fields` and filter the result instead. |
+    | `select` | No | For `listForSite`: list properties to return, for example `id,displayName,webUrl`. Column values are not properties: use `expand=fields`. |
+    | `top` | No | Page size for `listItems`. |
     | `body` | For createItem/updateItemFields | `createItem` → `{ fields: { <Column>: <value> } }`; `updateItemFields` → `{ <Column>: <value> }`. |
 
     ### permissions
