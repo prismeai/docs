@@ -69,7 +69,31 @@ This connector is used by four different roles. Jump to the section that matches
   - Directory (access-aware RAG): `User.Read`, `GroupMember.Read.All` (optional)
   - Sign-in / identity: `openid`, `profile`, `offline_access`
 - To index documents protected by a Microsoft Purview sensitivity label with the connection owner's rights, the delegated permission `user_impersonation` on **Azure Rights Management Services**. See [Rights-Protected Documents](/self-hosting/entreprise/protected-documents#delegated-mode).
+- Optional (OAuth per-user modes): `InformationProtectionPolicy.Read` (delegated), so that the `items` `sensitivityLabels` action also returns each label's name and whether it encrypts the file. See *Sensitivity label names (optional)* in the **Agent builder (Agent Creator)** tab below, under `items`: checking a file's sensitivity label.
 - For the **application (client-credentials)** mode instead, grant the equivalent **application** permissions (e.g. `Sites.Read.All`, `Files.Read.All`) and have a Global Administrator grant admin consent.
+
+<Warning>
+  Every scope listed in the connector's **Scopes** field must be consented on the Entra application in use (admin consent when your tenant requires it). When your tenant does not let users consent themselves, a scope without admin consent makes **every new connection** of the workspace fail. Have it consented in Microsoft Entra first, then add it to the field.
+</Warning>
+
+### Checking requested against granted scopes
+
+Microsoft lists the permissions it actually granted in its answer to every connection. In the OAuth modes, once you are connected, the configuration app compares them with the **Scopes** field:
+
+- **Requested but not granted**: if your last connection predates a change of the list, reconnect. Otherwise Microsoft did not grant these: have a Microsoft 365 administrator consent to them on the Entra application, or remove them from the field, then reconnect.
+- **Granted but not requested**: the application holds these permissions through another consent; the connector does not ask for them.
+- **Granted to the application**: with the `.default` option (below), there is no list to compare, so the configuration app lists what Microsoft granted.
+- Scopes of another Microsoft resource (such as Azure Rights Management) cannot be checked from the Microsoft Graph answer and are listed apart.
+
+The comparison reflects your own last connection: reconnect after changing the field to refresh it.
+
+When a connection fails because a consent is missing or a scope is unknown, the result window stays open instead of closing after a few seconds, and says what to do: which permission is missing (when Microsoft names it), then either have it consented in Microsoft Entra or remove it from the **Scopes** field.
+
+### Your own Entra app: request exactly what it was granted (`.default`)
+
+With **your own Microsoft Entra app** (OAuth2 per-user mode with your client ID), the configuration app offers **Ask for exactly the permissions granted to this Entra application (.default)**. Instead of the Microsoft Graph scopes, the connector then requests `https://graph.microsoft.com/.default`: Microsoft grants everything consented on your application, **write permissions included**. A permission your Microsoft administrator adds later reaches each user at their next connection, without changing anything in Prisme.ai. Nothing else stays in the list: Microsoft refuses a request that mixes `.default` with individual scopes. To keep a permission of another resource, such as `user_impersonation` on Azure Rights Management for protected documents, declare it on your Entra application and consent to it: `.default` then grants it too.
+
+This option is not available with the platform's central client, and a list holding `.default` cannot be saved there: `.default` would request every permission declared on the platform's application, write ones included.
 
 ### Restricting the connector to chosen sites (`Sites.Selected`)
 
@@ -343,13 +367,26 @@ https://graph.microsoft.com/User.Read
 
     ### items: checking a file's sensitivity label
 
-    The `sensitivityLabels` action returns the Microsoft Purview sensitivity labels applied to a file (`driveId` + `itemId`). An empty `labels` list means the file carries no label. Each label comes with its `sensitivityLabelId` and how it was applied (`assignmentMethod`); the label's display name is not resolved. It needs no permission beyond the ones the connector already requests (`Files.Read.All` or `Sites.Read.All`). Microsoft supports it only for file types that can carry a sensitivity label.
+    The `sensitivityLabels` action returns the Microsoft Purview sensitivity labels applied to a file (`driveId` + `itemId`). An empty `labels` list means the file carries no label. Each label comes with its `sensitivityLabelId` and how it was applied (`assignmentMethod`). Its name comes too when the permission below is granted. It needs no permission beyond the ones the connector already requests (`Files.Read.All` or `Sites.Read.All`). Microsoft supports it only for file types that can carry a sensitivity label.
 
     | Error | Meaning |
     |-------|---------|
     | 423 `fileDoubleKeyEncrypted` | The file is encrypted with double key encryption: it is protected, and its labels cannot be read. |
     | 423 `fileDecryptionNotSupported` | Microsoft cannot read this file's labels. |
     | 423 `fileDecryptionDeferred` | Microsoft has not read the labels yet: try again later. |
+
+    #### Sensitivity label names (optional)
+
+    In the OAuth per-user modes, when the user's connection was granted `InformationProtectionPolicy.Read`, each label also comes with its `name` and `hasProtection` (`true` when the label encrypts the file), read from the Microsoft Purview label catalog (Microsoft Graph beta, global cloud only). Microsoft answers with the labels published to that user, so each user's answers are cached separately, for one hour. Without that permission nothing changes: the label id only, and the catalog is never called. In the application (client-credentials) and access-token modes, label names are not available: the label id only.
+
+    To turn it on, in this order:
+
+    1. In Microsoft Entra, add the delegated Microsoft Graph permission `InformationProtectionPolicy.Read` to the application and consent to it (admin consent when your tenant requires it). With the platform's central client, your tenant's administrator consents to it for the platform application.
+    2. In the connector's configuration app, add **Read sensitivity label names** (`InformationProtectionPolicy.Read`) to the **Scopes** field, then click **Save authentication**. With your own Entra app and the `.default` option, skip this step.
+    3. Each user reconnects their Microsoft account once.
+    4. Verify: ask an agent whether a labelled file is protected. The answer now names the label and says whether it encrypts the file; in the configuration app, `InformationProtectionPolicy.Read` no longer appears under **Requested but not granted**.
+
+    The permission is in no default list and no preset: adding it to the field before it is consented can make every new connection fail.
 
     ### items: reading a file's content
 
@@ -844,6 +881,13 @@ With the read-only scopes, Microsoft refuses every folder creation, rename, move
 **"The calling agent could not be identified"**: The MCP capability *Scope* does not declare `agent_id`, so Agent Creator never injects the agent identity. Set the Scope to `context_id,agent_id,user_id` on the capability, then allow the agent in the config app.
 
 **"Microsoft Graph is not connected for this user"**: No per-user OAuth token. Open the configuration app (OAuth mode) and click **Connect**, or use the agent's connect flow.
+
+**Every new connection fails after a scope was added**
+- *Symptom*: the connection window shows "Connection failed" with `AADSTS65001` or `AADSTS90094` (consent missing), or `AADSTS650053` (scope unknown to the application), and names the scope when Microsoft does.
+- *Cause*: a scope of the **Scopes** field has no consent on the Entra application, and your tenant does not let users consent themselves; or the scope is misspelled or not declared on the application.
+- *Who fixes it*: a Microsoft 365 administrator (consent), or the workspace administrator (the **Scopes** field).
+- *Resolution*: have the scope consented on the Entra application in Microsoft Entra, or remove it from the **Scopes** field and click **Save authentication**.
+- *Verify*: reconnect, then make sure the scope no longer appears under **Requested but not granted** in the configuration app.
 
 **"Microsoft Graph token refresh failed … must reconnect"**: The stored refresh token was revoked or expired (Microsoft Entra invalidated it, or it aged past its limit). The connection is dropped automatically; the user must reconnect from the config app.
 
