@@ -532,6 +532,68 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /v1/voice/preview:
+    post:
+      tags: [Audio]
+      operationId: previewVoice
+      summary: Listen to a voice of the catalog
+      description: |
+        One short sentence read by a voice of a speech model, returned as an
+        MP3 data URL a browser plays as is (the listen buttons of AI
+        Governance). `voice` must match a voice of the catalog: only the
+        catalog's ids reach the provider. Platform administrators hear any
+        voice of the catalog; other callers, the voices their organization may
+        use (visible to it and in its allowed models) and that their role and
+        API key grant.
+
+        Rate limited per user (`config.voice.quotas.per_user.previews_per_hour`,
+        30 by default). The characters and their cost
+        (`pricing.per_1m_characters`) are counted in `analytics.llm.voice`.
+
+        Requires the `llm-gateway:models:audio-transcriptions` permission.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [voice]
+              properties:
+                voice:
+                  type: string
+                  maxLength: 300
+                  description: The voice, `<model_id>/<voice_id>`.
+                text:
+                  type: string
+                  maxLength: 200
+                  description: The sentence; the voice's `sample_text` by default, else a greeting.
+                rate:
+                  type: string
+                  maxLength: 8
+                  description: Speech rate, a multiplier between 0.5 and 2.
+      responses:
+        '200':
+          description: The sentence, read.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  audio:
+                    type: string
+                    description: '`data:audio/mpeg;base64,…`'
+                  characters:
+                    type: integer
+                  cost:
+                    type: number
+        '403':
+          description: '`VOICE_NOT_ALLOWED`: the organization, or the role or API key scopes of the caller, do not allow this model; or the permission is missing.'
+        '404':
+          description: '`VOICE_NOT_FOUND`: no such voice in the catalog.'
+        '429':
+          description: '`RATE_LIMITED`: too many previews in the hour.'
+        '502':
+          description: '`PROVIDER_ERROR` or `PROVIDER_NOT_CONFIGURED`: the provider did not answer with audio.'
   /v1/defaults:
     get:
       tags: [Defaults]
@@ -595,7 +657,7 @@ paths:
           name: type
           schema:
             type: string
-            enum: [completion, embeddings, image_generation, transcription]
+            enum: [completion, embeddings, image_generation, transcription, speech]
           description: Filter by model type.
         - in: query
           name: enabled
@@ -2331,7 +2393,7 @@ components:
         type:
           type: string
           maxLength: 64
-          enum: [completion, embeddings, image_generation, transcription]
+          enum: [completion, embeddings, image_generation, transcription, speech]
           description: Model family.
         display:
           type: object
@@ -2408,6 +2470,60 @@ components:
               type: string
               enum: [chat_completions, responses]
               description: Upstream API the model is called with. Absent = `chat_completions`. `responses` is needed by models that refuse function tools with a `reasoning_effort` on Chat Completions (GPT-6 family). Prefilled from the catalogue when the model is created, never changed by the catalogue sync.
+            speech:
+              type: object
+              description: |
+                Speech models only (`type: speech`): the provider that speaks
+                the voices. Credentials stay in the gateway configuration
+                (`config.providers`).
+              properties:
+                provider:
+                  type: string
+                  enum: [azure_speech, openai]
+                model:
+                  type: string
+                  description: 'The provider''s model (`gpt-4o-mini-tts`): letters, digits, underscores, dots, colons and dashes.'
+                resource:
+                  type: string
+                  description: azure_speech only. Name of a `config.providers.azure_openai` resource, whose key and custom domain speak the voices.
+                region:
+                  type: string
+                  description: azure_speech only. Regional endpoint (`swedencentral`) instead of the resource's custom domain.
+                hosting:
+                  type: string
+                  description: Where the provider runs, as shown to administrators.
+                outside_eu:
+                  type: boolean
+                  description: Shows the "outside EU" badge to platform and organization administrators. Informational, never blocking.
+        voices:
+          type: array
+          description: |
+            Speech models only. The voices the model offers, each referenced as
+            `<model_id>/<id>` by voice sessions and `POST /v1/voice/preview`.
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id:
+                type: string
+                description: 'The provider''s voice id, unique in the model: letters, digits, underscores, dots, colons and dashes.'
+              name:
+                type: string
+                maxLength: 100
+              languages:
+                type: array
+                items:
+                  type: string
+                description: BCP 47 tags (`fr-FR`).
+              multilingual:
+                type: boolean
+              gender:
+                type: string
+                enum: [female, male, neutral]
+              sample_text:
+                type: string
+                maxLength: 300
+                description: The sentence a preview reads.
         pricing:
           type: object
           description: Cost configuration used to compute `usage.cost`.
@@ -2432,6 +2548,10 @@ components:
                 Price of 1M input tokens written to the provider's prompt cache
                 (Anthropic, 0 = free). Optional: defaults to the input price × 1.25 for
                 claude, × 1 otherwise.
+            per_1m_characters:
+              type: number
+              format: double
+              description: Speech models. Cost of 1M characters spoken, counted by voice previews and voice sessions.
         tags:
           type: array
           description: Free-form tags used by the search/filter UI.
@@ -2462,7 +2582,7 @@ components:
         type:
           type: string
           maxLength: 64
-          enum: [completion, embeddings, image_generation, transcription]
+          enum: [completion, embeddings, image_generation, transcription, speech]
         display:
           type: object
         capabilities:
@@ -2483,6 +2603,7 @@ components:
           nullable: true
         dimensions: {}
         supported_dimensions: {}
+        voices: {}
         metrics: {}
         provider_config: {}
         pricing: {}
@@ -2500,7 +2621,7 @@ components:
         type:
           type: string
           maxLength: 64
-          enum: [completion, embeddings, image_generation, transcription]
+          enum: [completion, embeddings, image_generation, transcription, speech]
         display:
           type: object
         capabilities:
@@ -2521,6 +2642,7 @@ components:
           nullable: true
         dimensions: {}
         supported_dimensions: {}
+        voices: {}
         metrics: {}
         provider_config: {}
         pricing: {}
