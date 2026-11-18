@@ -415,7 +415,80 @@ Names starting with `.ds-events-` are datastreams underlying indexes and can be 
 
 **If events data cannot be lost**, the [existing indexes must be manually reindexed with the appropriate mapping](#reindexing-events-with-default-mapping).
 
+### Fix the mapping of events indices
+
+The fields an event schema declares (`events.types.<type>.schema` in a workspace `index.yml`) are mapped under `aggPayload` when the schema is saved. If the events indices of a workspace miss these fields (schema never applied, mapping update rejected by an older version), aggregations on them return nothing, without error, although the values are stored in the events. Typical symptom: AI Insights shows no statistics, or zeros, for an organization whose agents are used.
+
+Two procedures exist. **Start with the reconciliation**: it is enough whenever fields are missing, which is the case of empty analytics.
+
+| | [Reconcile events mappings](#reconcile-events-mappings) | [Reindex events with default mapping](#reindexing-events-with-default-mapping) |
+|---|---|---|
+| Use it when | Fields of the schema are not mapped: analytics or AI Insights empty while events exist, `Could not update Elasticsearch events mapping` when saving a schema | A field already mapped must change type (e.g. `text` to `keyword`), or events must be dropped to free disk space |
+| What it does | Adds the missing fields to the existing indices, rolls the data stream over when its write index cannot get them, then rewrites in place only the events whose fields are not indexed yet | Copies every event of the data stream into a new one with the current mapping, deletes the original data stream, then copies the events back |
+| Field type change | No: reported as a conflict, older indices keep their type until their retention ends | Yes |
+| Risk | None: nothing is deleted, the reindexing runs in background and can be rerun | Deletes the data stream: check every `_reindex` result before going on |
+| Effort | One or two API calls per workspace | Several Elasticsearch requests per data stream |
+
+### Reconcile events mappings
+
+The **events** service can realign the events indices of a workspace with the schema its DSUL declares, and reindex the events stored before their fields were mapped. Through the **api-gateway**, as a **super admin**:
+
+```bash
+# Preview: what would be added, conflicts, rollover, reindexing (default, changes nothing)
+curl -X POST -H "Authorization: Bearer $SUPERADMIN_TOKEN" \
+  "https://api.<your-domain>/sys/events/mappings/reconcile?workspaceId=<workspaceId>"
+
+# Apply, then reindex past events in background
+curl -X POST -H "Authorization: Bearer $SUPERADMIN_TOKEN" \
+  "https://api.<your-domain>/sys/events/mappings/reconcile?workspaceId=<workspaceId>&dryRun=false&reindex=true"
+```
+
+From inside the `events` container, the same routes are served under `/sys/mappings/*` with `x-prismeai-api-key: $INTERNAL_API_KEY`.
+
+| Parameter | Default | Effect |
+|---|---|---|
+| `workspaceId` | required | Workspace to reconcile |
+| `dryRun` | `true` | `false` to apply the changes |
+| `reindex` | `false` | `true` to reindex past events of the schema types |
+| `requestsPerSecond` | unlimited | Throttles the reindexing, in documents per second |
+
+The response gives:
+
+- `added`: the fields each backing index did not map yet;
+- `writeIndexConflicts`: the fields the write index already maps with another type. Elasticsearch / Opensearch cannot change a field type in place;
+- `olderIndicesConflicts`: the same on older indices, for information only. They keep their mapping until their retention ends, and are reported again on every call;
+- `rolloverNeeded`: `true` when the write index cannot get every expected field in place, because it maps one with another type or because a conflicting field is left out for every index. The data stream is then rolled over (`rolledOver: true`), so that new events get the expected mapping;
+- `reindex.task`: the reindexing task, an in-place `_update_by_query` of the events of each schema type where one of the fields of that type is not indexed yet. Events indexed since the mapping update are left out, so a rerun only rewrites what is left, except the events without a value for an optional field, which are taken on every call. Fields declared in a raw `events.mapping` are mapped but do not select events. A task already running on the same data stream is returned (`alreadyRunning`) instead of starting another one. `writeBlocked` lists the indices whose write block, set by the ILM force merge, was lifted for it. In dry run, `toReindex` gives the number of events the task would rewrite, to choose `requestsPerSecond` before starting it;
+- `status`: `skipped` with `reason: NoEventSchema` for a workspace without event schema. An unknown workspace answers 404.
+
+Follow the reindexing tasks:
+
+```bash
+curl -H "Authorization: Bearer $SUPERADMIN_TOKEN" "https://api.<your-domain>/sys/events/mappings/tasks?workspaceId=<workspaceId>"
+curl -H "Authorization: Bearer $SUPERADMIN_TOKEN" "https://api.<your-domain>/sys/events/mappings/tasks/<taskId>"
+```
+
+When the task completes, check its `response.failures`. An event whose value does not fit its field type stops the task there; fix or delete that event, or change the schema, then call the endpoint again with `reindex=true`.
+
+On Elasticsearch, the indices whose write block was lifted stay writable. The data stream only writes to its write index, but to set the block back once the task is completed:
+
+```bash
+curl -X PUT -H 'Content-Type: application/json' "$ES/<index>/_settings" -d '{"index.blocks.write": true}'
+```
+
+When the call also rolled the data stream over, ILM may force merge the previous write index, and block it, while the task runs. The task then reports failures on that index: call the endpoint again, it only reindexes what is left.
+
+The schemas are read from the workspaces API with the caller's token, or, without one, directly from the workspaces service with `INTERNAL_API_KEY`: `WORKSPACES_API_URL` must then be set on `prismeai-events`.
+
+<Info>
+AI Insights figures read live from the events (overview totals) show up once the reindexing task is completed. Its daily statistics (consumption, activity charts) are stored per day and not recomputed: rebuild the affected period by running the `jobs/backfill-org-analytics` automation of the AI Insights workspace from the builder, with `{ "orgSlug": "<org>", "from": "<first day>", "to": "<day after the last one>" }`.
+</Info>
+
+To change the type of a field already mapped, follow the procedure below instead.
+
 ### Reindexing events with default mapping
+
+This procedure rewrites a whole data stream. For missing fields, [Reconcile events mappings](#reconcile-events-mappings) is enough and safer: use this one only to change the type of a field already mapped, or to drop events.
 
 Follow these steps in order to reindex a workspace events datastream with the default index settings & mappings initialized (or updated) by `prismeai-events`:
 
