@@ -282,7 +282,13 @@ Pay attention to cluster health metrics and ensure adequate disk space for index
 
 ### Shard accounting
 
-Elasticsearch limits each node to **1000 shards** by default. A 3-node cluster can therefore hold at most 3000 shards. The events cleanup CronJob keeps this under control; if you approach the limit on a tenant you may need to consolidate older data streams or raise the per-node cap.  
+Elasticsearch and OpenSearch limit each data node to **1000 shards** by default, primaries and replicas included. A 3-node cluster can therefore hold at most 3000 shards. At the limit, the cluster refuses every new index, whichever service asks for it: see [When the cluster reaches the shard limit](#when-the-cluster-reaches-the-shard-limit). The [monitoring thresholds](/self-hosting/production-readiness/monitoring-thresholds) alert you well before.
+
+Three kinds of data create indices, and therefore consume shards (prefixes as in [Index-level patterns](#index-level-patterns)):
+
+- **Events**: one data stream per workspace, `${eventsPrefix}-events-<workspaceId>` on Elasticsearch or `events-${eventsPrefix}-<workspaceId>` on OpenSearch. Each rollover adds a backing index. The [events automated cleanup](#events-automated-cleanup) CronJob frees shards by deleting the data streams of small, inactive workspaces, and a deleted workspace's events are deleted with it (see ILM above).
+- **Knowledge bases**: one index per knowledge base, `${aikPrefix}_vs_<id>`, or `vs_<id>` when no prefix is set. Each one takes **2 shards** (1 primary, 1 replica), whatever its size. This includes the conversation knowledge base an agent creates the first time a file is attached in one of its conversations. These shards are freed only when the knowledge base, its agent or its owner is deleted: no CronJob removes them. A platform with many small knowledge bases reaches the shard limit long before its disk limit.
+- **Crawler and search engine**: the web pages indexed by `prismeai-crawler` for `prismeai-searchengine`, in `${crawlerPrefix}-searchengine-webpages-*`.
 
 In order to troubleshoot what patterns / apps consume the most shards, the **api-gateway** exposes a `/sys/events/*` route that returns the ES/OS `_cat/shards` as JSON. It is reserved to **super admins** (email in `SUPER_ADMIN_EMAILS`), and the gateway forwards to the events service `sys/*` APIs, so you can call it from outside the cluster:
 
@@ -337,7 +343,35 @@ Tenants are auto-detected from index names. When they can't be resolved (e.g. wo
 
 - `patterns`: comma-separated pattern templates (with `%s` as the tenant placeholder) to override the defaults above.
 - `tenants`: comma-separated tenant list to force grouping (like the `TENANTS` variable in the script) when auto-detection isn't enough.
-- `index`: restrict the underlying `_cat/shards` call to a given index/pattern.
+- `index`: restrict the underlying `_cat/shards` call to a given index/pattern. For instance, `index=*vs_*` counts the shards of knowledge bases alone, 2 per knowledge base.
+
+#### When the cluster reaches the shard limit
+
+**Symptom.** Index creation fails with this error (the numbers depend on your cluster):
+
+```text
+Validation Failed: 1: this action would add [2] total shards, but this cluster currently has [3000]/[3000] maximum shards open;
+```
+
+In Prisme.ai, it shows up as follows:
+
+- In Agent Creator, a file attached to a conversation shows `Conversation knowledge base unavailable` when the agent has no conversation knowledge base yet, and the agent answers without it. The full error is in the `ConversationKnowledgeBaseUnavailable` error event, in the [Activity](/products/ai-builder/activity) of the `agent-factory` workspace. Agents that already have one are not affected.
+- In Knowledge, creating a knowledge base fails with `INDEX_CREATION_FAILED`. The full error is in the output of the `v1/knowledge_bases` execution, in the [Activity](/products/ai-builder/activity) of the `storage` workspace.
+- New events data streams and their rollovers are refused as well.
+
+Existing knowledge bases keep working: their indices already exist.
+
+**Cause.** The cluster holds as many shards as its data nodes allow.
+
+**Resolution.** You need super admin access to the API and access to the cluster.
+
+1. Find what consumes the shards with `/sys/events/shards?group=true`, then `/sys/events/shards?index=*vs_*` for knowledge bases (see above).
+2. Free shards:
+   - **Events**: check that the cleanup CronJob is enabled (`events.cleanupjob: true`), then run it once by hand as described in [Troubleshooting cleanup jobs](#troubleshooting-cleanup-jobs).
+   - **Knowledge bases**: delete the knowledge bases, and the agents, that are no longer used. Deleting a knowledge base deletes its index and frees its 2 shards.
+3. If the remaining data still needs more shards, add data nodes: each one adds 1000 shards with the default limit. On Amazon OpenSearch Service 2.17 and later, AWS sets the limit to 1000 shards per 16 GB of JVM heap, up to 4000 per node: add nodes or use larger instances.
+
+**Verification.** `/sys/events/shards` reports a `total` below the limit, and attaching a file to an agent that has never received one succeeds.
 
 ### Move an Elasticsearch node without losing redundancy
 
@@ -381,7 +415,80 @@ Names starting with `.ds-events-` are datastreams underlying indexes and can be 
 
 **If events data cannot be lost**, the [existing indexes must be manually reindexed with the appropriate mapping](#reindexing-events-with-default-mapping).
 
+### Fix the mapping of events indices
+
+The fields an event schema declares (`events.types.<type>.schema` in a workspace `index.yml`) are mapped under `aggPayload` when the schema is saved. If the events indices of a workspace miss these fields (schema never applied, mapping update rejected by an older version), aggregations on them return nothing, without error, although the values are stored in the events. Typical symptom: AI Insights shows no statistics, or zeros, for an organization whose agents are used.
+
+Two procedures exist. **Start with the reconciliation**: it is enough whenever fields are missing, which is the case of empty analytics.
+
+| | [Reconcile events mappings](#reconcile-events-mappings) | [Reindex events with default mapping](#reindexing-events-with-default-mapping) |
+|---|---|---|
+| Use it when | Fields of the schema are not mapped: analytics or AI Insights empty while events exist, `Could not update Elasticsearch events mapping` when saving a schema | A field already mapped must change type (e.g. `text` to `keyword`), or events must be dropped to free disk space |
+| What it does | Adds the missing fields to the existing indices, rolls the data stream over when its write index cannot get them, then rewrites in place only the events whose fields are not indexed yet | Copies every event of the data stream into a new one with the current mapping, deletes the original data stream, then copies the events back |
+| Field type change | No: reported as a conflict, older indices keep their type until their retention ends | Yes |
+| Risk | None: nothing is deleted, the reindexing runs in background and can be rerun | Deletes the data stream: check every `_reindex` result before going on |
+| Effort | One or two API calls per workspace | Several Elasticsearch requests per data stream |
+
+### Reconcile events mappings
+
+The **events** service can realign the events indices of a workspace with the schema its DSUL declares, and reindex the events stored before their fields were mapped. Through the **api-gateway**, as a **super admin**:
+
+```bash
+# Preview: what would be added, conflicts, rollover, reindexing (default, changes nothing)
+curl -X POST -H "Authorization: Bearer $SUPERADMIN_TOKEN" \
+  "https://api.<your-domain>/sys/events/mappings/reconcile?workspaceId=<workspaceId>"
+
+# Apply, then reindex past events in background
+curl -X POST -H "Authorization: Bearer $SUPERADMIN_TOKEN" \
+  "https://api.<your-domain>/sys/events/mappings/reconcile?workspaceId=<workspaceId>&dryRun=false&reindex=true"
+```
+
+From inside the `events` container, the same routes are served under `/sys/mappings/*` with `x-prismeai-api-key: $INTERNAL_API_KEY`.
+
+| Parameter | Default | Effect |
+|---|---|---|
+| `workspaceId` | required | Workspace to reconcile |
+| `dryRun` | `true` | `false` to apply the changes |
+| `reindex` | `false` | `true` to reindex past events of the schema types |
+| `requestsPerSecond` | unlimited | Throttles the reindexing, in documents per second |
+
+The response gives:
+
+- `added`: the fields each backing index did not map yet;
+- `writeIndexConflicts`: the fields the write index already maps with another type. Elasticsearch / Opensearch cannot change a field type in place;
+- `olderIndicesConflicts`: the same on older indices, for information only. They keep their mapping until their retention ends, and are reported again on every call;
+- `rolloverNeeded`: `true` when the write index cannot get every expected field in place, because it maps one with another type or because a conflicting field is left out for every index. The data stream is then rolled over (`rolledOver: true`), so that new events get the expected mapping;
+- `reindex.task`: the reindexing task, an in-place `_update_by_query` of the events of each schema type where one of the fields of that type is not indexed yet. Events indexed since the mapping update are left out, so a rerun only rewrites what is left, except the events without a value for an optional field, which are taken on every call. Fields declared in a raw `events.mapping` are mapped but do not select events. A task already running on the same data stream is returned (`alreadyRunning`) instead of starting another one. `writeBlocked` lists the indices whose write block, set by the ILM force merge, was lifted for it. In dry run, `toReindex` gives the number of events the task would rewrite, to choose `requestsPerSecond` before starting it;
+- `status`: `skipped` with `reason: NoEventSchema` for a workspace without event schema. An unknown workspace answers 404.
+
+Follow the reindexing tasks:
+
+```bash
+curl -H "Authorization: Bearer $SUPERADMIN_TOKEN" "https://api.<your-domain>/sys/events/mappings/tasks?workspaceId=<workspaceId>"
+curl -H "Authorization: Bearer $SUPERADMIN_TOKEN" "https://api.<your-domain>/sys/events/mappings/tasks/<taskId>"
+```
+
+When the task completes, check its `response.failures`. An event whose value does not fit its field type stops the task there; fix or delete that event, or change the schema, then call the endpoint again with `reindex=true`.
+
+On Elasticsearch, the indices whose write block was lifted stay writable. The data stream only writes to its write index, but to set the block back once the task is completed:
+
+```bash
+curl -X PUT -H 'Content-Type: application/json' "$ES/<index>/_settings" -d '{"index.blocks.write": true}'
+```
+
+When the call also rolled the data stream over, ILM may force merge the previous write index, and block it, while the task runs. The task then reports failures on that index: call the endpoint again, it only reindexes what is left.
+
+The schemas are read from the workspaces API with the caller's token, or, without one, directly from the workspaces service with `INTERNAL_API_KEY`: `WORKSPACES_API_URL` must then be set on `prismeai-events`.
+
+<Info>
+AI Insights figures read live from the events (overview totals) show up once the reindexing task is completed. Its daily statistics (consumption, activity charts) are stored per day and not recomputed: rebuild the affected period by running the `jobs/backfill-org-analytics` automation of the AI Insights workspace from the builder, with `{ "orgSlug": "<org>", "from": "<first day>", "to": "<day after the last one>" }`.
+</Info>
+
+To change the type of a field already mapped, follow the procedure below instead.
+
 ### Reindexing events with default mapping
+
+This procedure rewrites a whole data stream. For missing fields, [Reconcile events mappings](#reconcile-events-mappings) is enough and safer: use this one only to change the type of a field already mapped, or to drop events.
 
 Follow these steps in order to reindex a workspace events datastream with the default index settings & mappings initialized (or updated) by `prismeai-events`:
 
