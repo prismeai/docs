@@ -1039,12 +1039,17 @@ components:
           type: string
         status:
           type: string
-          description: '`renamed`, or `not_found` when no secret is named `from`, or
-            `conflict` when a secret is already named `to`'
+          description: '`renamed`; `already_renamed` when no secret is named `from` any
+            more and one is named `to`, as when the same rename is sent again;
+            `not_found` when no secret is named `from` nor `to`; `conflict` when
+            a secret is already named `to`, or `from` is `to`; `error` when this
+            rename failed, the others going on'
           enum:
             - renamed
+            - already_renamed
             - not_found
             - conflict
+            - error
 
     WorkspaceSystemSecrets:
       type: object
@@ -13874,6 +13879,7 @@ paths:
             literal prefix'
           schema:
             type: string
+            maxLength: 255
         - &SECURE_SECRETS_INCLUDE_APPS
           name: includeApps
           in: query
@@ -13888,6 +13894,7 @@ paths:
           schema:
             type: integer
             minimum: 0
+            maximum: 100000
         - name: limit
           in: query
           description: 'With `apiVersion=secureSecrets`: page size, 50 by default'
@@ -13897,9 +13904,18 @@ paths:
             maximum: 500
       responses:
         '200':
-          description: The secrets of the workspace, or with `apiVersion=secureSecrets`, a
-            page of its encrypted secrets. A page shorter than `limit` is the
-            last one.
+          description: 'The secrets of the workspace, or with `apiVersion=secureSecrets`,
+            a page of its encrypted secrets. Names reserved for the platform
+            (`prismeai_`) are never listed, nor expired secrets.'
+          headers:
+            X-Has-More:
+              description: 'With `apiVersion=secureSecrets`: `true` when another page follows,
+                `false` on the last one'
+              schema:
+                type: string
+                enum:
+                  - 'true'
+                  - 'false'
           content:
             application/json:
               schema:
@@ -13998,8 +14014,10 @@ paths:
     delete:
       summary: Delete Workspace Encrypted Secrets By Prefix
       description: 'Delete the encrypted secrets of the workspace (`scope: workspace`)
-        whose names start with a prefix, among those the caller may delete.
-        Owners only.'
+        whose names start with a prefix, among those the caller may delete: the
+        first 500 by name, expired ones included. Send the same call again while
+        `hasMore` is `true`. Names reserved for the platform (`prismeai_`) are
+        never deleted, and a prefix starting with it is refused. Owners only.'
       operationId: deleteWorkspaceSecureSecrets
       tags:
         - 'Secrets'
@@ -14032,6 +14050,9 @@ paths:
                     description: Names of the deleted secrets
                     items:
                       type: string
+                  hasMore:
+                    type: boolean
+                    description: More secrets under this prefix are left to delete, by the same call
         '400':
           description: Bad parameters
           content:
@@ -14064,8 +14085,12 @@ paths:
         Rename encrypted secrets of the workspace (`scope: workspace`), up to
         100 per call. Only their names change: values, versions and expiry dates
         are kept. Each one is renamed on its own, if no secret already bears its
-        new name: one failing does not undo the others, and the same call can be
-        sent again. Platform administrators only.
+        new name, and gets its own status: one failing does not undo nor stop
+        the others, and the same call can be sent again. A name may enter or
+        leave `app:<source workspace id>:`, as when an app's source workspace
+        changes: the secret then belongs to the app its new name designates.
+        Names reserved for the platform (`prismeai_`) are refused. Platform
+        administrators only.
       operationId: renameWorkspaceSecureSecrets
       tags:
         - 'Secrets'
@@ -14087,7 +14112,9 @@ paths:
               properties:
                 renames:
                   type: array
-                  description: From 1 to 100 renames, applied in this order
+                  description: From 1 to 100 renames, applied in this order. Past 100, the call is
+                    refused.
+                  minItems: 1
                   items:
                     type: object
                     required:
@@ -14097,9 +14124,11 @@ paths:
                       from:
                         type: string
                         minLength: 1
+                        maxLength: 255
                       to:
                         type: string
                         minLength: 1
+                        maxLength: 255
       responses:
         '200':
           description: One result per rename, in the order asked
@@ -14162,7 +14191,8 @@ paths:
         - <<: *SECURE_SECRETS_API_VERSION
           description: 'With `secureSecrets`, deletes the encrypted secret of the
             workspace (`scope: workspace`) with this name, `app:` ones included,
-            instead of its secret. Owners only.'
+            instead of its secret. Names reserved for the platform (`prismeai_`)
+            are refused. Owners only.'
       responses:
         '200':
           description: Success Response
