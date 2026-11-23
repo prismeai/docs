@@ -1,0 +1,109 @@
+---
+title: "File Policies Module"
+description: "Apply client file policies to a file on the server, from the metadata its parser extracted"
+---
+
+Runtime modules are the built-in capabilities you call from automations on the foundation, and the **file-policies** module is one of them. It applies the [client file policies](/products/agent-factory/hooks#the-client-side-file-gate) the browser checks before an upload to a file on the server, from the metadata the document parser extracted: the same hooks give the same verdict on both sides.
+
+## evaluate
+
+Evaluate the `client` hooks of a list against one file.
+
+```yaml
+- run:
+    module: file-policies
+    function: evaluate
+    parameters:
+      event: after_file_parse
+      hooks: "{{hooks}}"
+      file:
+        name: "{{file.name}}"
+        mime_type: "{{file.mime_type}}"
+        size: "{{file.size}}"
+        source_type: file
+      metadata: "{{parsedMetadata}}"
+    output: verdict
+# verdict → { allowed: false, reason: "Classification not allowed.", guardId: "classification-gate",
+#             property: "mip:label:id", file_type: "application/pdf" }
+```
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| event | string | yes | | Only the hooks whose `events` contain it are evaluated, such as `before_upload` or `after_file_parse`. |
+| hooks | array | yes | | The hooks to apply, as stored. Hooks that are not `client`, that have no `policy`, or that are disabled without being `immutable` are skipped. Anything other than a list fails the call with `FilePoliciesError`. |
+| file | object | yes | | `name`, `mime_type` (the declared type), `size`, and `source_type`: `file` or `web`. |
+| metadata | object | no | | The flat metadata the parser extracted, keys named as Apache Tika names them. Anything that is not an object (`null`, absent, an empty string): the file could not be read. |
+
+The module does not merge hook levels: pass the hooks that apply, already resolved from the agent, organization and platform levels.
+
+### Type of the file
+
+Rules and `applies_to` read the type of the file as `file.type`, the first of:
+
+1. The type the parser detected (`Content-Type`, the first one when it lists several, without parameters), for a PDF or an Office document only. On text formats the parser guesses (a `.md` file reads as `text/plain`), so a binary document cannot pass as text and a text file keeps its type.
+2. The declared `mime_type`. A `.csv` declared as `application/vnd.ms-excel` is typed `text/csv`, as in the browser.
+3. `text/html` for a `web` source.
+
+When none applies, the call fails with `FilePoliciesError`.
+
+In `applies_to`, target Office documents with a family such as `application/vnd.openxmlformats-officedocument.*` rather than one exact type: depending on the parser, a macro-enabled document or a template reads as its plain type.
+
+### Metadata read
+
+| Parser key | Property in rules |
+|---|---|
+| `meta:custom:<Name>` | `custom.<Name>` |
+| `custom:<Name>`, when there is no `meta:custom:<Name>` (OpenDocument user-defined fields) | `custom.<Name>` |
+| `pdf:docinfo:custom:<Name>` | `info.<Name>` |
+| `mip:labels`, `mip:label:*` | `mip:labels`, `mip:label:*` |
+
+Other keys are ignored. A custom value is trimmed, and an empty one skipped, as in the browser. `file.name` and `file.size` come from `file`.
+
+`mip:labels` is the JSON list of the labels the parser read from the document's label record (`LabelInfo.xml`), in document order, and `mip:label:*` holds the first one. Without that list, the module reads the `MSIP_Label_*` properties as the browser does: same order, `name` and `enabled` value. A document the parser decrypted (`mip:protection:label` set) carries the label of its licence instead. A hook with `mip_tenant_id` then sees the label of that tenant, see [Microsoft Purview / MIP sensitivity labels](/products/agent-factory/hooks#microsoft-purview--mip-sensitivity-labels). Boldon James labels are normalized as in the browser.
+
+### Result
+
+| Field | Type | Description |
+|---|---|---|
+| allowed | boolean | `false` when a hook refuses the file. |
+| reason | string | The `message` of the rule that refused, when it has one. A per-locale message gives its `en` text, else the first language given. |
+| guardId | string | The `id` of the hook that refused. |
+| property | string | The property of the rule that refused. |
+| unreadable | boolean | `true` when `metadata` is missing and a hook covering the file needed it: the file was refused, or passed because that hook sets `on_unreadable: allow`. |
+| misconfigured | boolean | `true` when the hook that refused is malformed, or has a `deny` rule that `validate` refuses: a property the server does not read, a value that is not a string, a pattern RE2 rejects or the browser reads differently, patterns over the weight budget. |
+| file_type | string | The `file.type` the hooks were evaluated against. |
+
+Hooks are evaluated in order and the first refusal wins. When `metadata` is missing, a hook whose policy reads more than `file.*` refuses the files it covers, unless its target sets `on_unreadable: allow`; a file that passes that way still comes back with `unreadable: true`, so the caller can tell it from a normal verdict. Unlike in the browser, such a file keeps its type: it is not matched against every Office type.
+
+<Note>
+`matches` patterns run under [RE2](https://github.com/google/re2/wiki/Syntax), in linear time, and are matched against the first 1024 characters of the value, as in the browser. A `deny` rule whose pattern `validate` refuses makes its hook `misconfigured`: every file the hook covers is refused. Check hooks with `validate` when they are saved. A rule with `on_fail: allow` never refuses a file, so its patterns are not compiled.
+</Note>
+
+## validate
+
+Check that a `client` hook can be evaluated on the server.
+
+```yaml
+- run:
+    module: file-policies
+    function: validate
+    parameters:
+      hook: "{{body}}"
+    output: check
+# check → { valid: false, errors: ["rule 1: email.X-Classification cannot be read when a document is indexed"] }
+```
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| hook | object | yes | | The hook to check, as stored. |
+
+Returns `{ valid, errors }`, where `errors` names the rule (`rule 1`, `rule 2`, …) for each of these problems:
+
+- a malformed rule: its `property`, `operator`, `on_fail` or `allowed` (see [Policy rules](/products/agent-factory/hooks#policy-rules));
+- an `allowed` value that is not a string;
+- a `mip:label:*` property other than `id`, `name`, `siteId`, `method`, `enabled` and `contentBits`, which neither the browser nor the server ever reads, whatever the event;
+- a `matches` pattern that is longer than 1024 characters, that RE2 or the browser cannot compile (a lookaround, a backreference, an inline flag such as `(?i)`), or that the two engines read differently (see [Checks at save](/products/agent-factory/hooks#checks-at-save));
+- `matches` patterns that weigh more than 1024 in total: 1 per character or group, 1/8 more per extra character inside `[...]`, `x{n,m}` counting `m` times `x`;
+- when `events` contains `after_file_parse`, a `deny` rule on a property the server cannot read. Only `file.*` except `file.readable`, the six `mip:label:*` properties above, `custom.*` and `bj:label:*` are.
+
+The other [target fields](/products/agent-factory/hooks#target-fields), such as `applies_to` and `mip_tenant_id`, are not checked here.
