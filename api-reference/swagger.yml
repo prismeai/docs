@@ -1011,6 +1011,46 @@ components:
           permissions:
             $ref: '#/components/schemas/PermissionsMap'
 
+    SecureSecretListing:
+      type: object
+      description: An encrypted secret of a workspace, by its name. Never its value.
+      required:
+        - name
+      properties:
+        name:
+          type: string
+        createdAt:
+          type: string
+        updatedAt:
+          type: string
+        expiresAt:
+          type: string
+
+    SecureSecretRenameResult:
+      type: object
+      required:
+        - from
+        - to
+        - status
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        status:
+          type: string
+          description: '`renamed`; `already_renamed` when no secret is named `from` any
+            more and one is named `to`, as when the same rename is sent again;
+            `not_found` when no secret is named `from` nor `to`; `conflict` when
+            a secret is already named `to`, or `from` is `to`; `error` when this
+            rename failed, the others going on'
+          enum:
+            - renamed
+            - already_renamed
+            - not_found
+            - conflict
+            - error
+
     WorkspaceSystemSecrets:
       type: object
       properties:
@@ -13821,13 +13861,69 @@ paths:
           required: true
           schema:
             type: string
+        - &SECURE_SECRETS_API_VERSION
+          name: apiVersion
+          in: query
+          description: 'With `secureSecrets`, works on the encrypted secrets of the
+            workspace (`scope: workspace`) instead of its secrets: a page of
+            their names and dates, sorted by name, never their values. Owners
+            only.'
+          schema:
+            type: string
+            enum:
+              - secureSecrets
+        - &SECURE_SECRETS_PREFIX
+          name: prefix
+          in: query
+          description: 'With `apiVersion=secureSecrets`: only the names starting with this
+            literal prefix'
+          schema:
+            type: string
+            maxLength: 255
+        - &SECURE_SECRETS_INCLUDE_APPS
+          name: includeApps
+          in: query
+          description: 'With `apiVersion=secureSecrets`: also the secrets of the installed
+            apps, named `app:…`. They are left out otherwise, unless `prefix`
+            itself starts with `app:`.'
+          schema:
+            type: boolean
+        - name: page
+          in: query
+          description: 'With `apiVersion=secureSecrets`: page number, from 0'
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 100000
+        - name: limit
+          in: query
+          description: 'With `apiVersion=secureSecrets`: page size, 50 by default'
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
       responses:
         '200':
-          description: Success Response
+          description: 'The secrets of the workspace, or with `apiVersion=secureSecrets`,
+            a page of its encrypted secrets. Names reserved for the platform
+            (`prismeai_`) are never listed, nor expired secrets.'
+          headers:
+            X-Has-More:
+              description: 'With `apiVersion=secureSecrets`: `true` when another page follows,
+                `false` on the last one'
+              schema:
+                type: string
+                enum:
+                  - 'true'
+                  - 'false'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/WorkspaceSecrets'
+                oneOf:
+                  - $ref: '#/components/schemas/WorkspaceSecrets'
+                  - type: array
+                    items:
+                      $ref: '#/components/schemas/SecureSecretListing'
         '404':
           description: Object not found
           content:
@@ -13915,6 +14011,163 @@ paths:
       requestBody: *PATCH_BODY
       responses: *PATCH_RESPONSES
 
+    delete:
+      summary: Delete Workspace Encrypted Secrets By Prefix
+      description: 'Delete the encrypted secrets of the workspace (`scope: workspace`)
+        whose names start with a prefix, among those the caller may delete: the
+        first 500 by name, expired ones included. Send the same call again while
+        `hasMore` is `true`. Names reserved for the platform (`prismeai_`) are
+        never deleted, and a prefix starting with it is refused. Owners only.'
+      operationId: deleteWorkspaceSecureSecrets
+      tags:
+        - 'Secrets'
+      parameters:
+        - name: 'workspaceId'
+          in: 'path'
+          description: 'Workspace id'
+          required: true
+          schema:
+            type: string
+        - <<: *SECURE_SECRETS_API_VERSION
+          required: true
+          description: 'Must be `secureSecrets`'
+        - <<: *SECURE_SECRETS_PREFIX
+          required: true
+          description: 'Literal prefix of the names to delete'
+        - *SECURE_SECRETS_INCLUDE_APPS
+      responses:
+        '200':
+          description: Success Response
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - deleted
+                properties:
+                  deleted:
+                    type: array
+                    description: Names of the deleted secrets
+                    items:
+                      type: string
+                  hasMore:
+                    type: boolean
+                    description: More secrets under this prefix are left to delete, by the same call
+        '400':
+          description: Bad parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BadParametersError'
+        '401':
+          description: AuthenticationError
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthenticationError'
+        '403':
+          description: Bad permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ForbiddenError'
+        '404':
+          description: Object not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObjectNotFoundError'
+
+  /v2/workspaces/{workspaceId}/security/secrets/rename:
+    post:
+      summary: Rename Workspace Encrypted Secrets
+      description: >-
+        Rename encrypted secrets of the workspace (`scope: workspace`), up to
+        100 per call. Only their names change: values, versions and expiry dates
+        are kept. Each one is renamed on its own, if no secret already bears its
+        new name, and gets its own status: one failing does not undo nor stop
+        the others, and the same call can be sent again. A name may enter or
+        leave `app:<source workspace id>:`, as when an app's source workspace
+        changes: the secret then belongs to the app its new name designates.
+        Names reserved for the platform (`prismeai_`) are refused. Platform
+        administrators only.
+      operationId: renameWorkspaceSecureSecrets
+      tags:
+        - 'Secrets'
+      parameters:
+        - name: 'workspaceId'
+          in: 'path'
+          description: 'Workspace id'
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - renames
+              properties:
+                renames:
+                  type: array
+                  description: From 1 to 100 renames, applied in this order. Past 100, the call is
+                    refused.
+                  minItems: 1
+                  items:
+                    type: object
+                    required:
+                      - from
+                      - to
+                    properties:
+                      from:
+                        type: string
+                        minLength: 1
+                        maxLength: 255
+                      to:
+                        type: string
+                        minLength: 1
+                        maxLength: 255
+      responses:
+        '200':
+          description: One result per rename, in the order asked
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - results
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SecureSecretRenameResult'
+        '400':
+          description: Bad parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BadParametersError'
+        '401':
+          description: AuthenticationError
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthenticationError'
+        '403':
+          description: Bad permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ForbiddenError'
+        '404':
+          description: Object not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObjectNotFoundError'
+
   /v2/workspaces/{workspaceId}/security/secrets/{secretName}:
     delete:
       summary: Delete Workspace Secret
@@ -13931,10 +14184,15 @@ paths:
             type: string
         - name: 'secretName'
           in: 'path'
-          description: 'Automation slug'
+          description: 'Secret name'
           required: true
           schema:
             type: string
+        - <<: *SECURE_SECRETS_API_VERSION
+          description: 'With `secureSecrets`, deletes the encrypted secret of the
+            workspace (`scope: workspace`) with this name, `app:` ones included,
+            instead of its secret. Names reserved for the platform (`prismeai_`)
+            are refused. Owners only.'
       responses:
         '200':
           description: Success Response
