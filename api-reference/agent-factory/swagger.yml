@@ -5096,6 +5096,109 @@ paths:
               example:
                 available: false
                 reason: FORBIDDEN
+  /v1/voice/preference:
+    parameters:
+      - name: language
+        in: query
+        required: false
+        description: Language of the session (ISO 639-1 or a language tag) that `active`, `default` and `voices` are given for; every language when absent.
+        schema:
+          type: string
+          maxLength: 16
+          example: fr
+    get:
+      tags: [Voice]
+      operationId: getVoicePreference
+      summary: Read the voice the signed-in member chose, and the voices offered
+      description: |
+        The voice the member chose for voice sessions, kept on the server so that
+        it follows them on every device. A session reads, in order: the member's
+        choice, the agent's voice, the organization's default for the language,
+        its fallback voice, the platform's voice. A voice that is no longer
+        offered, or that does not speak the session's language, is skipped.
+
+        With `agent_id`, `default` takes that agent's voice into account (when
+        the caller may read the agent).
+      parameters:
+        - name: agent_id
+          in: query
+          required: false
+          description: The agent the picker is opened for.
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        '200':
+          description: The member's choice and the voices offered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicePreference'
+        '401':
+          description: No signed-in user.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: No `audio-transcriptions` permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      tags: [Voice]
+      operationId: setVoicePreference
+      summary: Record the voice the signed-in member chose
+      description: |
+        Records a voice the member's organization offers, in any language; a
+        session that it does not speak skips it. `voice: null` goes back to the
+        default voice.
+      parameters:
+        - name: agent_id
+          in: query
+          required: false
+          description: The agent the picker is opened for, as for GET.
+          schema:
+            type: string
+            maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [voice]
+              properties:
+                voice:
+                  type: string
+                  nullable: true
+                  maxLength: 300
+                  description: The voice, `<model_id>/<voice_id>` (a `ref` of `voices`), or null for the default.
+      responses:
+        '200':
+          description: Recorded; the same answer as GET.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicePreference'
+        '400':
+          description: '`VOICE_NOT_OFFERED`: the organization does not offer this voice.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [Voice]
+      operationId: resetVoicePreference
+      summary: Go back to the default voice
+      responses:
+        '200':
+          description: Reset; the same answer as GET, `voice` null.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicePreference'
   /v1/push/devices:
     post:
       tags: [Push]
@@ -5368,6 +5471,74 @@ components:
         invocation and delivered to the hook target in `callback.token`.
         `Authorization: Bearer cbt_...` is also accepted.
   schemas:
+    VoicePreference:
+      type: object
+      required: [voice, active, default, voices]
+      properties:
+        voice:
+          type: string
+          nullable: true
+          description: The voice the member chose, `<model_id>/<voice_id>`; null for the default.
+        active:
+          type: boolean
+          description: Whether a session in `language` reads the member's choice (the organization still offers it and it speaks the language); false without a choice.
+        default:
+          type: object
+          description: The voice a session reads without the member's choice. A session also skips a catalog voice whose provider is not configured, which this answer does not check.
+          properties:
+            ref:
+              type: string
+              nullable: true
+              description: Its reference; null for the platform's voice outside the catalog.
+            name:
+              type: string
+            source:
+              type: string
+              enum: [agent, org_language, org_fallback, platform]
+        voices:
+          type: array
+          description: The voices the organization offers in `language`, as `GET /v1/voice/availability?voices=true` lists them.
+          items:
+            type: object
+            properties:
+              ref:
+                type: string
+              model_id:
+                type: string
+              id:
+                type: string
+              name:
+                type: string
+              languages:
+                type: array
+                items:
+                  type: string
+              multilingual:
+                type: boolean
+              gender:
+                type: string
+              provider:
+                type: string
+              outside_eu:
+                type: boolean
+      example:
+        voice: openai-tts/nova
+        active: true
+        default:
+          ref: openai-tts/alloy
+          name: Alloy
+          source: org_language
+        voices:
+          - ref: openai-tts/alloy
+            model_id: openai-tts
+            id: alloy
+            name: Alloy
+            languages: [fr-FR]
+          - ref: openai-tts/nova
+            model_id: openai-tts
+            id: nova
+            name: Nova
+            languages: [fr-FR]
     # ----------------------------------------------------------------
     # Common envelopes
     # ----------------------------------------------------------------
@@ -5786,6 +5957,11 @@ components:
         conversation_file_tools_enabled:
           type: boolean
           description: Opt-in. Exposes the read tools of the Knowledge MCP on the files attached to the current conversation.
+        voice:
+          type: string
+          nullable: true
+          maxLength: 300
+          description: "The agent's voice for voice sessions, a catalog reference `<model_id>/<voice_id>`, read after the member's own choice (`/v1/voice/preference`) and before the organization's default. Takes effect on publish."
         visibility:
           type: string
           enum: [public, private, restricted]
@@ -6039,6 +6215,11 @@ components:
         conversation_file_tools_enabled:
           type: boolean
           description: Opt-in. Exposes the read tools of the Knowledge MCP on the files attached to the current conversation.
+        voice:
+          type: string
+          nullable: true
+          maxLength: 300
+          description: "The agent's voice for voice sessions, a catalog reference `<model_id>/<voice_id>` among the voices the caller's organization offers (`GET /v1/voice/preference` lists them), else 400 `VOICE_NOT_OFFERED`; `null` removes it. Like the rest of the configuration, it takes effect on publish. A voice the organization stops offering is skipped by the sessions."
         visibility:
           type: string
           enum: [public, private, restricted]
