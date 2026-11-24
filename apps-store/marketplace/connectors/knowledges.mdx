@@ -145,9 +145,9 @@ This connector is used by three different roles. Jump to the section that matche
 
     | Action | Description |
     |--------|-------------|
-    | `list` | List knowledge bases. `scope` accepts `owned`, `shared`, `all`, `agents` (comma-separable); filter by `name` substring or `status`. |
+    | `list` | List knowledge bases. `scope` accepts `owned`, `shared`, `all`, `agents` (comma-separable; default `owned,shared`; `all` and `agents` need admin or agent access); filter by `name` substring or `status` (`creating`, `active`, `failed`, `deleting`). |
     | `create` | Create a knowledge base. Only `name` is required; `embedding`, `chunking_strategy`, `parser` and `provider` default to the platform settings. |
-    | `get` | Get a knowledge base by `knowledge_id`. Pass `include: "processing"` to probe live crawler status and metrics. |
+    | `get` | Get a knowledge base by `knowledge_id`. Pass `include: "processing"` (the only value) to probe live crawler status and metrics. |
     | `update` | Update metadata (`name`, `description`, `chunking_strategy`, `parser`, `file_parsing`) and `crawl_settings`. |
     | `delete` | Delete a knowledge base. Cascades to its documents and vectors; native platform files are preserved. |
     | `search` | Semantic search. Hits carry `document_id`, which `documents.download` resolves into a link. |
@@ -156,13 +156,13 @@ This connector is used by three different roles. Jump to the section that matche
 
     | Action | Description |
     |--------|-------------|
-    | `list` | List a knowledge base's documents; filter by `status`, `source_type`, `origin`, `web_source_id` or a `search` substring. |
+    | `list` | List a knowledge base's documents; filter by `status`, `source_type`, `origin`, `scope`, `web_source_id` or a `search` substring (values below). |
     | `add` | Attach a source: `source_url` (a URL to ingest) and/or `native_file_id` (an already-uploaded platform file). Idempotent — re-adding the same source refreshes it. |
     | `get` | Get a document, including its indexing state (`status`, `last_error`, `indexed_at`). |
     | `update` | Edit `tags`, `metadata`, `expires_at` or `filename`. Source fields are immutable. |
     | `delete` | Detach the source and delete its vectors. The native file is never deleted. |
     | `getChunks` | List the chunks produced for a document (paginated). |
-    | `reindex` | Re-run indexing on an existing document, optionally overriding `parser` or `chunking_strategy`. |
+    | `reindex` | Re-run indexing on an existing document, optionally overriding `parser` (`tika`, `tika-ocr`, `unstructured`, `unstructured-ocr`, `llm`, or `default` to clear the override) or `chunking_strategy`. |
     | `download` | Resolve a browser-usable URL: a short-lived link for uploads, the original `source_url` otherwise. |
 
     ### `webSources`
@@ -213,7 +213,7 @@ This connector is used by three different roles. Jump to the section that matche
     | `embedding` | No | Object `{ model, dimensions }`. Defaults to the platform's embedding settings. |
     | `dimensions` | No | Shorthand for `embedding.dimensions`. |
     | `chunking_strategy` | No | `{ type: "auto" }` (default) or `{ type: "static", max_chunk_size_tokens, chunk_overlap_tokens }`. |
-    | `parser` | No | Parsing backend override: `tika`, `tika-ocr`, `unstructured`, `unstructured-ocr`, `llm`. |
+    | `parser` | No | Parsing backend override: `tika`, `tika-ocr`, `unstructured`, `unstructured-ocr`, `llm`. Any other value is refused. |
     | `provider` | No | Vector index backend. Defaults to the platform setting. |
 
     ### `knowledges` (action: `search`)
@@ -239,8 +239,10 @@ This connector is used by three different roles. Jump to the section that matche
     | `query` | Yes | Natural-language query (max 2048 characters). |
     | `limit` | No | Maximum number of hits. |
     | `min_score` | No | Score threshold below which hits are dropped. |
-    | `filter` | No | Structured filter AST over `tags.*` fields: a leaf `{ op, field, value }` (`op` = `eq`, `ne`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`) composed with `{ and: [...] }`, `{ or: [...] }`, `{ not: {...} }`. |
-    | `scope` | No | `knowledge` (default) or `conversation`. |
+    | `filter` | No | Structured filter AST: a leaf `{ op, field, value }` composed with `{ and: [...] }`, `{ or: [...] }`, `{ not: {...} }` (8 levels and 100 leaves at most). `op`: `eq`, `ne`, `gt`, `gte`, `lt`, `lte` (scalar value), `in`, `nin` (array value), `exists` (boolean value), `matches` (string value). `field`: only `tags.<key>`, for example `tags.department`; `source_type`, `origin`, `metadata.*` and `web_source_id` are refused. |
+    | `scope` | No | `knowledge` or `conversation` (needs `conversation_id`); omit it to search both. |
+
+    When Storage refuses a value that the call sent (a `filter` field or operator, a `parser`), the error returned to the agent lists the values that action accepts, so the agent can correct its call instead of guessing again. This applies to `knowledges` `search`, `create` and `update`, and to `documents` `add` and `reindex`. List filters are never refused: an unknown `scope` or `status` returns an empty list.
 
     ### `documents` (action: `add`)
 
@@ -265,6 +267,7 @@ This connector is used by three different roles. Jump to the section that matche
     | `native_file_id` | No* | Id of a file already uploaded to the platform. |
     | `filename` | No | Display name of the document. |
     | `mime_type` | No | Content type hint for the ingested URL. |
+    | `source_type` | No | `uploaded_file`, `remote_file` or `web_page`. Inferred when omitted: `uploaded_file` with `native_file_id`, `web_page` for a bare URL; pass `remote_file` for a non-HTML file at a URL. `connector_document` is reserved to connector synchronisation and refused here. |
     | `tags` | No | Key/value **object** (not an array), used later as search filters. |
     | `metadata` | No | Free-form key/value object. |
     | `expires_at` | No | Unix seconds or ISO date after which the document is dropped. |
@@ -292,7 +295,20 @@ This connector is used by three different roles. Jump to the section that matche
     | `knowledge_id` | Yes | Knowledge base the document belongs to. |
     | `document_id` | Yes | The document id returned by `add` / `list`. |
 
-    Returns the document with its indexing state: `status` (`queued`, `in_progress`, `completed`, `failed`, `fetch_expired`, `rejected`), `last_error` and `indexed_at`. This is the call to make when a user asks "is my file ready?".
+    Returns the document with its indexing state: `status` (`queued`, `in_progress`, `completed`, `failed`, `fetch_expired`, `rejected` when a policy refused the document), `last_error` and `indexed_at`. This is the call to make when a user asks "is my file ready?".
+
+    ### `documents` (action: `list`)
+
+    | Parameter | Required | Description |
+    |-----------|----------|-------------|
+    | `action` | Yes | Must be `list`. |
+    | `knowledge_id` | Yes | Knowledge base whose documents to list. |
+    | `status` | No | `queued`, `in_progress`, `completed`, `failed`, `fetch_expired`, `rejected`; comma-separated for several (for example `queued,failed`). |
+    | `source_type` | No | `uploaded_file`, `remote_file`, `web_page` or `connector_document`. An unknown value is ignored and every document comes back. |
+    | `origin` | No | `user` (added by someone) or `web_source` (produced by a crawl seed). |
+    | `scope` | No | `knowledge` or `conversation`. |
+
+    An unknown `status`, `origin` or `scope` value is not refused: the list simply comes back empty.
 
     ### `webSources` (action: `add`)
 
