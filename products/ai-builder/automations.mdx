@@ -863,6 +863,7 @@ Once triggered, automations execute a sequence of instructions in order. Here ar
 
         - **base64** : return the base64 encoded response body
         - **data_url** : return the response body encoded as a data_url
+        - **pipe** : return a handle that a later fetch sends, without loading the body. See [Copying a file without loading it](#copying-a-file-without-loading-it)
       </Tab>
       <Tab title="multipart/form-data">
         ```yaml
@@ -1303,13 +1304,13 @@ Calls an HTTP endpoint.
 | `multipart` | array | - | Multipart/form-data fields (file uploads). See the Fetch accordion above. |
 | `auth.basic.user` / `auth.basic.password` | string | - | HTTP Basic auth. |
 | `auth.awsv4` | object | - | AWS SigV4 signing. See the Fetch accordion above. |
-| `outputMode` | `body` \| `detailed_response` \| `base64` \| `data_url` | `body` | Shape of the value left in `output`. |
+| `outputMode` | `body` \| `detailed_response` \| `base64` \| `data_url` \| `pipe` | `body` | Shape of the value left in `output`. `pipe` leaves the body unread, see [Copying a file without loading it](#copying-a-file-without-loading-it). |
 | `stream` | object | - | Emit each SSE chunk as an event instead of buffering. See the Fetch accordion above. |
 | `emitErrors` | boolean | `true` | When `true`, an HTTP error (4xx, 5xx) or a network failure emits a `runtime.fetch.failed` event. The run continues either way: the error is returned in `output`. |
 | `timeout` | number (ms) | `FETCH_HEADERS_TIMEOUT` / `FETCH_BODY_TIMEOUT` (300000) | Inactivity bound, applied both while waiting for the response headers and between two body chunks. It is not a total duration cap: a response that keeps sending is never interrupted, so a long LLM completion is left intact. |
 | `maxRetries` | integer | `FETCH_MAX_RETRIES` (4) | Maximum number of automatic retries for this call. `0` sends the request once. A value above the platform's `FETCH_MAX_RETRIES` is lowered to it. See [Sending a request only once](#sending-a-request-only-once). |
 | `redirect` | `follow` \| `manual` \| `error` | `follow` | `follow` follows redirects transparently. `manual` returns the 3xx response itself, not as an error, so the automation can check its `location` header before following it. `error` fails the fetch with `UnexpectedRedirect`. See [Redirects and response size](#redirects-and-response-size). |
-| `maxResponseSize` | number (bytes, ≥ 1) | - | Maximum size of the response body, counted after decompression. Reading stops as soon as the limit is crossed and the fetch fails with `ResponseTooLarge`. A streamed response is refused with `StreamResponseRefused`. Cannot be combined with `stream`. See [Redirects and response size](#redirects-and-response-size). |
+| `maxResponseSize` | number (bytes, ≥ 1) | - | Maximum size of the response body, counted after decompression. Reading stops as soon as the limit is crossed and the fetch fails with `ResponseTooLarge`. A streamed response is refused with `StreamResponseRefused`. Cannot be combined with `stream`. With `outputMode: pipe`, it bounds the bytes sent, up to the platform's `FETCH_PIPE_MAX_SIZE`. See [Redirects and response size](#redirects-and-response-size). |
 | `output` | string | - | Variable name receiving the response. |
 
 **Output:**
@@ -1322,7 +1323,7 @@ Calls an HTTP endpoint.
 | Network failure, or a 429, 502 or 503 (by default) still failing after the automatic retries, or at the first attempt with `maxRetries: 0` | `{ error, response }`, whatever the `outputMode`. |
 | Redirect with `redirect: error`, body above `maxResponseSize`, or streamed response with `maxResponseSize` | `{ error, response }`, whatever the `outputMode`, with `error.error` set to `UnexpectedRedirect`, `ResponseTooLarge` or `StreamResponseRefused`. For `ResponseTooLarge` and `StreamResponseRefused`, `response` keeps the `status` and `headers`, without the body. |
 
-**Raises:** only when the instruction is invalid (empty or malformed URL, forbidden host, unknown `redirect` mode, `maxRetries` that is not a whole number of 0 or more, `maxResponseSize` that is not a number of at least 1, or `maxResponseSize` combined with `stream`), or when a successful JSON response is not valid JSON. **Often chained with:** `set`, `conditions`, `repeat` (for streams).
+**Raises:** only when the instruction is invalid (empty or malformed URL, forbidden host, unknown `redirect` mode, `maxRetries` that is not a whole number of 0 or more, `maxResponseSize` that is not a number of at least 1, `maxResponseSize` combined with `stream`, or a pipe handle where it cannot be sent), or when a successful JSON response is not valid JSON. **Often chained with:** `set`, `conditions`, `repeat` (for streams).
 
 <Note>
 **Bounding a server that never answers.** Without `timeout`, a host that accepts the connection and then stays silent holds the automation for the underlying 300s default: the tool stays "running", the task stays in the working status and no error is raised. Set `timeout` on calls to endpoints you do not control, such as remote MCP servers, so a silent peer fails fast instead of freezing the run. Self-hosters can change the platform-wide defaults with `FETCH_HEADERS_TIMEOUT` and `FETCH_BODY_TIMEOUT`, see [Environment Variables](/self-hosting/kubernetes/environment-variables).
@@ -1379,6 +1380,43 @@ Set `maxRetries: 0` on a request that must not reach the server twice, such as a
 ```
 
 `maxRetries` can only lower the platform's limit. Self-hosters set the defaults with `FETCH_MAX_RETRIES`, `FETCH_RETRY_STATUS` and `FETCH_RETRY_CODES`, see [Environment Variables](/self-hosting/kubernetes/environment-variables).
+
+#### Copying a file without loading it
+
+With `outputMode: pipe`, `fetch` does not read a successful (2xx) response: `output.body` is a handle such as `$pipe:Xk3…`, and the `fetch` that later sends this handle, as its `body` or as a `multipart` value, copies the response to its destination as it arrives. The file never sits in the automation's memory, whatever its size: use it to move a document from one service to another.
+
+```yaml
+- fetch:
+    url: https://files.example.com/reports/2024.pdf
+    outputMode: pipe
+    output: source
+- fetch:
+    url: https://storage.example.com/upload
+    method: POST
+    multipart:
+      - fieldname: file
+        value: '{{source.body}}'
+    output: uploaded
+```
+
+- **Output.** `{ status, headers, body }`, `body` being the handle. A response other than 2xx is returned as with `outputMode: detailed_response`, without a handle.
+- **Sending it.** The handle must be the whole `body` or the whole value of a `multipart` part, in a request other than `GET`. As a `body`, the request keeps the source `content-type`, unless you set one. As a `multipart` file, the part takes the source content-type and the filename given by its `Content-Disposition` header, unless you set `contentType` or `filename`.
+- **Once, in the same execution.** A handle is sent once, by a `fetch` of the execution that opened it: pass it in a variable, not in an `emit` payload, whose listener may run on another runtime instance. A handle that is never sent is closed when the execution ends, or after `FETCH_PIPE_TTL` (60 seconds by default).
+- **No retry, no redirect.** The bytes are sent as they are read, so a request sending a handle is never retried, and a redirect fails it with `UnexpectedRedirect`, unless `redirect: manual` returns the 3xx itself. To try again, fetch the source again.
+- **Size.** `maxResponseSize`, on the fetch that opens the handle, bounds the bytes sent, up to the platform's `FETCH_PIPE_MAX_SIZE` (1 GiB by default), which also applies when it is unset. A source announcing a larger size is refused at once, a source crossing the limit cuts the upload: both fail with `ResponseTooLarge`.
+- **Open handles.** A runtime instance keeps at most `FETCH_PIPE_MAX_OPEN` handles (100 by default) open or being sent, for all workspaces together: send a handle soon after opening it.
+- **Refused instructions.** A handle inside a longer text, signed with `auth.awsv4`, sent by a `GET`, or given as `body` along with `multipart`, and `outputMode: pipe` with `stream` or on the fetch that sends a handle.
+
+Failures are returned in `output` as `{ error, response }`, `error.error` being one of:
+
+| `error.error` | When |
+|---|---|
+| `PipeNotFound` | The handle was already sent, was closed, or belongs to another execution. |
+| `PipeLimitReached` | `FETCH_PIPE_MAX_OPEN` handles are already open or being sent on the runtime instance. |
+| `ResponseTooLarge` | The source is larger than the size limit. |
+| `UnexpectedRedirect` | The destination answered a request sending a handle with a redirect. |
+
+The `runtime.fetch.requested` audit event of a request sending a handle has no `requestSize`.
 
 ### `wait`
 
