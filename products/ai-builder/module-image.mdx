@@ -29,7 +29,7 @@ Returns `{ format, width, height }`, or `null` when the data is empty, not one o
 
 ## fit
 
-Downscale an image so that neither side exceeds `maxSide` pixels. The aspect ratio is kept, and the image is never enlarged.
+Downscale an image so that neither side exceeds `maxSide` pixels, and optionally its encoded size `maxBytes`. The aspect ratio is kept, and the image is never enlarged.
 
 ```yaml
 - run:
@@ -37,7 +37,8 @@ Downscale an image so that neither side exceeds `maxSide` pixels. The aspect rat
     function: fit
     parameters:
       data: "{{file.base64}}"
-      maxSide: 8000
+      maxSide: 2048
+      maxBytes: 3670016
     output: fitted
 - conditions:
     '{{fitted.error}}':
@@ -53,10 +54,11 @@ Downscale an image so that neither side exceeds `maxSide` pixels. The aspect rat
 | data | string | yes | | The image in base64, bare or as a `data:` URI. Line breaks are ignored. |
 | maxSide | number | yes | | Maximum width and height of the result, in pixels. A positive integer. |
 | format | string | no | the input's | Output format: `png`, `jpeg` or `webp`. Without it, the image keeps its format, and a gif that has to be rewritten becomes a png (first frame). Transparent areas turn white in a `jpeg`. |
+| maxBytes | number | no | | Maximum size of the result, in bytes, such as a model provider's per-image limit. A heavier result is re-encoded as `jpeg`, unless `format` is set; still too heavy, `fit` returns `output_too_heavy`. A positive integer. |
 
 The EXIF orientation is applied, so a phone photo comes out the right way up, without an orientation tag.
 
-When the image already fits, keeps its format and has no orientation to apply, it is returned unchanged with `resized: false`. Only its header is read then: a corrupt image can come back unchanged. Otherwise it is returned rewritten:
+When the image already fits, keeps its format, has no orientation to apply and is within `maxBytes`, it is returned unchanged with `resized: false`. Only its header is read then: a corrupt image can come back unchanged. Otherwise it is returned rewritten:
 
 | Field | Description |
 |---|---|
@@ -66,22 +68,27 @@ When the image already fits, keeps its format and has no orientation to apply, i
 | originalWidth, originalHeight | The dimensions of the input, as displayed. |
 | resized | `true` when the image was downscaled, converted or turned. |
 
-An image that cannot be fitted does not stop the automation. `fit` returns `{ error }` instead, with a `message` from the decoder for `unreadable`, `timeout` and some `too_many_pixels`:
+An image that cannot be fitted does not stop the automation. `fit` returns `{ error }` instead, with a `message` for some of them (`unreadable`, `timeout`, `too_costly`, `busy`, `output_too_heavy`):
 
 | Error | Cause |
 |---|---|
 | `invalid_max_side` | `maxSide` is missing, or not a positive integer. |
+| `invalid_max_bytes` | `maxBytes` is not a positive integer. |
 | `invalid_format` | `format` is not `png`, `jpeg` or `webp`. |
 | `empty_image` | `data` is empty. |
 | `unsupported_format` | The image is not a png, jpeg, gif or webp. |
-| `too_heavy` | The decoded image is larger than the runtime allows (50 MB by default). |
-| `too_many_pixels` | The image has more pixels than the runtime allows (16383 × 16383 by default), or fitting it would take more memory than allowed (512 MB by default, estimated from its size and format). The `message` gives the estimate. |
-| `timeout` | Processing took longer than the runtime allows (30 s by default). |
+| `too_heavy` | The decoded image is larger than the runtime allows (25 MB by default). Refused before decoding. |
+| `too_many_pixels` | The image has more pixels than the runtime allows (50 megapixels by default). Refused before decoding. |
+| `too_costly` | Fitting the image would take more memory than allowed (256 MB by default), estimated from its size and format before decoding: a progressive JPEG costs more than a baseline one. The `message` gives the estimate. |
+| `busy` | Too many images are waiting to be fitted on this runtime instance, or none could start within 10 seconds (default). Try again later. |
+| `aborted` | The execution was cancelled while the image was waiting its turn. |
+| `timeout` | Processing took longer than the runtime allows (10 s by default). |
 | `output_too_large` | The result exceeds what the output format can hold (16383 px per side for `webp`). |
+| `output_too_heavy` | The result is still larger than `maxBytes`, even re-encoded as `jpeg`. |
 | `unreadable` | The image is corrupt or truncated. |
 
-The memory a fit takes grows with the output size: a `maxSide` close to what the consumer of the image actually uses keeps it low. A runtime instance fits one image at a time by default; other calls wait their turn.
+The memory and time a fit takes grow with the output size: a `maxSide` close to what the consumer of the image actually uses keeps them low. Model providers keep no more than 1568 to 3072 px per side, so a larger `maxSide` only makes the image heavier. A runtime instance fits one image at a time by default; other calls wait their turn, up to 10 seconds, then get `busy`.
 
 <Note>
-On a self-hosted platform, the limits of `fit` are set on the runtime: `IMAGE_MAX_INPUT_BYTES`, `IMAGE_MAX_INPUT_PIXELS`, `IMAGE_MAX_FIT_MEMORY`, `IMAGE_FIT_TIMEOUT_SECONDS`, `IMAGE_MAX_CONCURRENT_FITS` and `IMAGE_LIBVIPS_THREADS`. See [Environment variables](/self-hosting/kubernetes/environment-variables).
+On a self-hosted platform, the limits of `fit` are set on the runtime: `IMAGE_MAX_INPUT_BYTES`, `IMAGE_MAX_INPUT_PIXELS`, `IMAGE_MAX_FIT_MEMORY`, `IMAGE_FIT_TIMEOUT_SECONDS`, `IMAGE_MAX_CONCURRENT_FITS`, `IMAGE_MAX_QUEUED_FITS`, `IMAGE_QUEUE_TIMEOUT_SECONDS` and `IMAGE_LIBVIPS_THREADS`. See [Environment variables](/self-hosting/kubernetes/environment-variables).
 </Note>
