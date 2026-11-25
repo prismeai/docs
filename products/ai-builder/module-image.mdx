@@ -1,0 +1,87 @@
+---
+title: "Image Module"
+description: "Read the dimensions of an image and downscale it in automations"
+---
+
+Runtime modules are the built-in capabilities you call from automations on the foundation, and the **image** module is one of them. It reads the dimensions of a base64 image and downscales it under a size limit, inside the runtime: the image never leaves it, and no Custom Code function is needed. Typical use: bringing an image under a model provider's pixel limit before sending it to the model.
+
+It reads **png**, **jpeg**, **gif** and **webp** images. Any other format (svg, tiff, heif, pdf…) is refused before being decoded.
+
+## dimensions
+
+Read the format and dimensions of an image from its header only, without decoding the image.
+
+```yaml
+- run:
+    module: image
+    function: dimensions
+    parameters:
+      data: "{{file.base64}}"
+    output: dims
+# dims → { format: "png", width: 1440, height: 9200 }
+```
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| data | string | yes | | The image in base64, bare or as a `data:` URI. Line breaks are ignored. |
+
+Returns `{ format, width, height }`, or `null` when the data is empty, not one of the four formats, or its header is unreadable. `width` and `height` are the stored dimensions: a phone photo shot in portrait can be stored in landscape with an EXIF orientation, and reports its stored sides here. The longest side is the same either way.
+
+## fit
+
+Downscale an image so that neither side exceeds `maxSide` pixels. The aspect ratio is kept, and the image is never enlarged.
+
+```yaml
+- run:
+    module: image
+    function: fit
+    parameters:
+      data: "{{file.base64}}"
+      maxSide: 8000
+    output: fitted
+- conditions:
+    '{{fitted.error}}':
+      - comment: "The image could not be fitted: tell the user"
+    default:
+      - set:
+          name: imageUrl
+          value: "data:{{fitted.mediaType}};base64,{{fitted.data}}"
+```
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| data | string | yes | | The image in base64, bare or as a `data:` URI. Line breaks are ignored. |
+| maxSide | number | yes | | Maximum width and height of the result, in pixels. A positive integer. |
+| format | string | no | the input's | Output format: `png`, `jpeg` or `webp`. Without it, the image keeps its format, and a gif that has to be rewritten becomes a png (first frame). Transparent areas turn white in a `jpeg`. |
+
+The EXIF orientation is applied, so a phone photo comes out the right way up, without an orientation tag.
+
+When the image already fits, keeps its format and has no orientation to apply, it is returned unchanged with `resized: false`. Only its header is read then: a corrupt image can come back unchanged. Otherwise it is returned rewritten:
+
+| Field | Description |
+|---|---|
+| data | The image in bare base64 (no `data:` prefix). |
+| mediaType | Its media type, such as `image/png`. |
+| width, height | Its dimensions, as displayed. |
+| originalWidth, originalHeight | The dimensions of the input, as displayed. |
+| resized | `true` when the image was downscaled, converted or turned. |
+
+An image that cannot be fitted does not stop the automation. `fit` returns `{ error }` instead, with a `message` from the decoder for `unreadable`, `timeout` and some `too_many_pixels`:
+
+| Error | Cause |
+|---|---|
+| `invalid_max_side` | `maxSide` is missing, or not a positive integer. |
+| `invalid_format` | `format` is not `png`, `jpeg` or `webp`. |
+| `empty_image` | `data` is empty. |
+| `unsupported_format` | The image is not a png, jpeg, gif or webp. |
+| `too_heavy` | The decoded image is larger than the runtime allows (50 MB by default). |
+| `too_many_pixels` | The image has more pixels than the runtime allows (16383 × 16383 by default), or fitting it would take more memory than allowed (512 MB by default, estimated from its size and format). The `message` gives the estimate. |
+| `timeout` | Processing took longer than the runtime allows (30 s by default). |
+| `output_too_large` | The result exceeds what the output format can hold (16383 px per side for `webp`). |
+| `unreadable` | The image is corrupt or truncated. |
+
+The memory a fit takes grows with the output size: a `maxSide` close to what the consumer of the image actually uses keeps it low. A runtime instance fits one image at a time by default; other calls wait their turn.
+
+<Note>
+On a self-hosted platform, the limits of `fit` are set on the runtime: `IMAGE_MAX_INPUT_BYTES`, `IMAGE_MAX_INPUT_PIXELS`, `IMAGE_MAX_FIT_MEMORY`, `IMAGE_FIT_TIMEOUT_SECONDS`, `IMAGE_MAX_CONCURRENT_FITS` and `IMAGE_LIBVIPS_THREADS`. See [Environment variables](/self-hosting/kubernetes/environment-variables).
+</Note>
