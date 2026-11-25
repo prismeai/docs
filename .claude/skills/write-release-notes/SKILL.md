@@ -53,8 +53,8 @@ Report the reconciliation to the operator in their language, before writing:
 
 Formats and templates: [references/formats.md](references/formats.md).
 
-1. **`get-started/whats-new.mdx`**: a new `<Update label="vX.Y.Z">` block under `## Latest Release`. It holds a `<Warning>` that lists the breaking changes and links to the Breaking Changes section, then **Features / Improvements / Bugfixes**. Move the previous release under `## Previous Releases`. If a `Next release` block exists (pre-written by teammates), fold its content into the version block and remove it.
-2. **`get-started/breaking-changes.mdx`**: a table row (`[vX.Y.Z](#vX-Y-Z)`, **Actions:** …, **Breaking:** …) and an `<Update>` section: a `<Note>` with the numbered **Actions to take**, then the **Breaking changes** bullets. Rename any `Next release` section, and update its row and anchors.
+1. **`get-started/whats-new.mdx`**: a new `<Update label="vX.Y.Z">` block under `## Latest Release`. It holds a short `<Warning>` that says who must act and links to the release's Breaking Changes section, then **Features / Improvements / Bugfixes**. Move the previous release under `## Previous Releases`. If a `Next release` block exists (pre-written by teammates), fold its content into the version block and remove it.
+2. **`get-started/breaking-changes.mdx`**: an `<Update>` section that sorts every change into up to four tiers, self-hosted first. Each change is a collapsed accordion with an **Impacted if** line, then **What changes** and **What to do**. The page has no summary table. Rename any `Next release` section and its anchors.
 3. **The plain-text changelog `CHANGELOG-vX.Y.Z.md`**: the same content, used for the announcement. It uses plain `(https://docs.prisme.ai/...)` URLs, no trailing periods, and a different header. Write it where the operator asks (by default their Desktop), outside the repository. If the operator keeps a cumulative changelog file, prepend the block to it too. Keep the copies identical.
 
 ### Link every entry to its doc
@@ -81,9 +81,9 @@ Two rules apply to every release, with no exception.
 
 1. **Every Helm-related action or breaking change names the chart and its version.** This applies to every action ("Upgrade Helm `prismeai-apps` `0.9.1` and `prismeai-core` `1.13.0`", "In the values of `prismeai-apps` `0.9.1`, …") and every breaking change ("From Helm `prismeai-apps` `0.9.1`, …"), in all four places:
    - the Warning box of What's New;
-   - the breaking-changes table row;
-   - its numbered actions;
-   - its breaking bullets.
+   - the Impacted if line of each change;
+   - its What changes and What to do;
+   - the plain-text changelog.
 
    Write "the chart", "the Helm charts of this release" or a value without its chart nowhere. Before publishing, search the release's text for `Helm`, `chart` and `values`, and check that each occurrence carries a chart name and a version.
 2. **Every Helm release appears in the chart list with its name and version.** The list is at the end of **Improvements**, as in every previous release: one `- **Helm chart <name>:**` parent bullet per chart, then a `` - `<version>`: <what it changes> `` sub-bullet per version, newest first. The same list goes in the plain-text changelog.

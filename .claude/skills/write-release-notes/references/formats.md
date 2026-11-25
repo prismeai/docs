@@ -1,6 +1,6 @@
 # Release notes formats
 
-The examples come from v27.10.0. Copy the structure, not the content.
+The examples come from v27.10.0 and v27.11.0. Copy the structure, not the content.
 
 ## Entry style
 
@@ -26,15 +26,12 @@ Relative links, as `See [Title](/path#anchor).` at the end of the entry. Every e
 ```mdx
 ## Latest Release
 
-<Update label="v27.10.0" description="Releasing version v27.10.0">
+<Update label="v27.11.0" description="Releasing version v27.11.0">
 
 <Warning>
-**This version contains breaking changes — check them before upgrading.**
+**Actions required before upgrading** if you self-host, use custom roles or organization API keys that create agents or knowledge bases, or install apps that use `assumeRole`. Five other changes only break specific setups, and four change a behaviour with nothing to do.
 
-- Self-hosted: Node and Python functions run in two containers (`prismeai-apps` `0.9.1`): move the functions `resources` to `node.resources` and `python.resources`, ... See [Kubernetes resources → Functions sizing](/self-hosting/kubernetes/resources#functions-sizing).
-- The crawler webhook only accepts the crawler's platform identity: upgrade the API gateway and Helm `prismeai-core` `1.13.0` together.
-
-[See the v27.10.0 breaking changes and actions →](/get-started/breaking-changes#v27-10-0)
+[See who is impacted in v27.11.0 →](/get-started/breaking-changes#v27-11-0)
 </Warning>
 
 **Features:**
@@ -52,42 +49,78 @@ Relative links, as `See [Title](/path#anchor).` at the end of the entry. Every e
 
 ## Previous Releases
 
-<Update label="v27.9.1" description="Releasing version v27.9.1">
+<Update label="v27.10.0" description="Releasing version v27.10.0">
 ...
 ```
 
-Mintlify builds the anchor from the label: `v27.10.0` becomes `#v27-10-0`. A release without breaking changes has no `<Warning>`.
+The `<Warning>` does not list the changes: in one or two sentences, it names who must act and counts the other changes, then links to the release's Breaking Changes section, which says who is impacted by each one. Mintlify builds the anchor from the label: `v27.10.0` becomes `#v27-10-0`. A release without actions or breaking changes has no `<Warning>`.
 
 ## `get-started/breaking-changes.mdx`
 
-1. **Table row**, newest first, under the existing header. Use short phrases separated by `;`, and name the charts with their versions.
+The examples come from v27.11.0. The page has no summary table: each release is one `<Update>` section, placed above the previous release's.
 
-```
-| [v27.10.0](#v27-10-0) | **Actions:** Upgrade Helm `prismeai-apps` `0.9.1` and `prismeai-core` `1.13.0`; Move the `prismeai-functions` `resources` to ...; Set `allow_internal_url_targets` for MCP servers on a private network<br />**Breaking:** Node and Python functions run in two containers; The capabilities catalog refuses private MCP addresses; ... |
-```
+### The four tiers
 
-2. **Section**, placed above the previous release's.
+Sort every action and breaking change of the release by what it asks of the reader. Show a tier only when the release has something in it, in this order:
+
+| Tier | Callout | Goes there when |
+|---|---|---|
+| **Actions required · Self-hosted platforms only** | `icon="server" color="#E57373"` | Only a self-hosted operator can do it: Helm upgrade, values, env vars, API gateway configuration, migration scripts run on the platform. On Prisme.ai SaaS, Prisme.ai does it. |
+| **Actions required · All platforms, SaaS and self-hosted** | `icon="globe" color="#E57373"` | A customer must act on SaaS too, or something stops working: roles, permissions, API keys, grants, workspace settings. |
+| **Breaking changes** | `icon="triangle-exclamation" color="#C9963F"` | It breaks only a specific setup or usage, and that setup can be named in the Impacted if line. |
+| **Behaviour changes** | `icon="circle-info" color="#A3AAB8"` | Something behaves differently, but nothing to do in most cases. |
+
+When a change hesitates between two tiers, choose and tell the operator which calls you made. A change in the "All platforms" tier can still end with a self-hosted-only step.
+
+Each tier opens with its fixed sentence, copied exactly:
 
 ```mdx
-<Update label="v27.10.0" description="Actions and breaking changes">
+<Callout icon="server" color="#E57373">
+**Actions required** · <span className="tier-scope">Self-hosted platforms only</span> — before upgrading. On Prisme.ai SaaS, they are done for you.
 
-<Note>
-**Actions to take**
+<AccordionGroup>
+...
+</AccordionGroup>
+</Callout>
 
-1. **Size the two functions containers.** Helm `prismeai-apps` `0.9.1` runs the functions in two containers. In the `prismeai-functions` values, ... **While your values still set `resources`, the chart fails to render** ... See [...](...).
-2. **Self-hosted: upgrade the API gateway and Helm `prismeai-core` `1.13.0` together.** ...
-</Note>
+<Callout icon="globe" color="#E57373">
+**Actions required** · <span className="tier-scope">All platforms, SaaS and self-hosted</span> — something stops working until you act.
 
-**Breaking changes**
+<Callout icon="triangle-exclamation" color="#C9963F">
+**Breaking changes** — each one breaks only the setup named under its title. If it's yours, open it to see what to do.
 
-- **Node and Python functions run in two containers.** From Helm `prismeai-apps` `0.9.1`, ...
-- **Only platform administrators can register a workspace** or rename a registered one. Workspaces already registered stay registered.
+<Callout icon="circle-info" color="#A3AAB8">
+**Behaviour changes** — nothing to do in most cases.
+```
+
+### One accordion per change
+
+```mdx
+<Update label="v27.11.0" description="Actions and breaking changes">
+
+<Callout icon="server" color="#E57373">
+**Actions required** · <span className="tier-scope">Self-hosted platforms only</span> — before upgrading. On Prisme.ai SaaS, they are done for you.
+
+<AccordionGroup>
+<Accordion title="Workspace assets need new API gateway routes" description={<span className="impact-line">Impacted if: you <span className="impact-kw">self-host</span> with Helm <span className="impact-kw">prismeai-core older than 1.15.0</span>, or your <span className="impact-kw">own API gateway configuration</span></span>}>
+**What changes:** workspace assets need the `assets` endpoint and the `assetUploads` pipeline of the API gateway. Without them, anonymous visitors get a `401` on public assets and publishing a large site times out.
+
+**What to do:** upgrade Helm `prismeai-core` `1.15.1`. If you maintain your own API gateway configuration, add the `assets` endpoint and the `assetUploads` pipeline instead. See [Configuration → Serving workspace assets](/self-hosting/kubernetes/configuration#serving-workspace-assets).
+</Accordion>
+</AccordionGroup>
+</Callout>
 
 </Update>
 ```
 
-- **Actions** are numbered, imperative and ordered as the upgrade runs. Prefix self-hosted-only actions with `Self-hosted:`.
-- **Breaking changes** start with a bold statement of the change, then say what it breaks and why.
+- **Title:** the change as a short statement, sentence case, no final period. Titles must be unique across the whole page: Mintlify derives an anchor from each one.
+- **Impacted if** (`description`): the setup that is affected, in reader terms, so readers open only the changes that concern them. Wrap the two or three deciding words in `<span className="impact-kw">`. The value must be a single `<span className="impact-line">`: a fragment `<>…</>` renders a blank page.
+- **What changes:** what behaves differently and what the reader sees when it breaks (error, status, missing data).
+- **What to do:** the action, as one sentence or a numbered list ordered as the upgrade runs, then a `See [...](...)` link. In the Behaviour tier, write "nothing to do" when that is true, or say what to check.
+- Put options and flags in backticks, also inside the Impacted if line: a bare `--flag` renders as an em dash.
+- Helm: the chart and its version, in the Impacted if line and the What to do (`prismeai-core older than 1.15.0`, upgrade `prismeai-core` `1.15.1`).
+
+The tiers, the Impacted if line and the keywords are styled in `custom.css` (`.tier-scope`, `.impact-line`, `.impact-kw`, and the accordion-in-callout rules). Do not restyle them per release.
 
 ## Plain-text changelog `CHANGELOG-vX.Y.Z.md`
 
@@ -122,4 +155,4 @@ The content is the same as What's New. The changes:
 |---|---|
 | `... does X. See [Title](/a/b#c).` | `... does X (https://docs.prisme.ai/a/b#c)` |
 | `... does X.` | `... does X` |
-| `<Warning>` list + "See the breaking changes →" | `**Breaking changes & actions required:** ... (URL)` followed by the list |
+| `<Warning>` + "See who is impacted →" | `**Breaking changes & actions required:** ... (URL)` followed by one line per action and breaking change of the release: its title, then who is impacted |
