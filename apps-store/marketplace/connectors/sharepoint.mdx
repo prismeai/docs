@@ -14,7 +14,7 @@ import SharepointTutorial from "/snippets/tutorials/sharepoint.mdx";
   style={{ float: "left", marginRight: "1.25rem", marginBottom: "0.5rem" }}
 />
 
-The SharePoint app provides read/write access to Microsoft SharePoint Online and OneDrive through the [Microsoft Graph](https://learn.microsoft.com/en-us/graph/overview) REST API (v1.0): sites, document libraries (drives), files and folders, SharePoint lists, sharing permissions, and the Azure AD directory. It can also read Excel `.xlsx` workbooks and Word `.docx` documents **natively**: cell values and document text are parsed in-process, with no download, OCR or external extraction service. It can be consumed two ways: as a remote MCP server that **Agent Creator** agents call as tools, or as a Builder app whose instructions you call directly from DSUL. The MCP surface groups every operation into **nine entity tools** (`sites`, `drives`, `items`, `search`, `permissions`, `lists`, `directory`, `workbook`, `documents`), each driven by an `action` argument, and runs in the **tenant app-instance context** (it resolves the installing workspace's own credentials). Authentication is per-user and supports several modes:
+The SharePoint app provides read/write access to Microsoft SharePoint Online and OneDrive through the [Microsoft Graph](https://learn.microsoft.com/en-us/graph/overview) REST API (v1.0): sites, document libraries (drives), files and folders, SharePoint lists, sharing permissions, and the Azure AD directory. It can also read Excel `.xlsx` workbooks and Word `.docx` documents **natively**: cell values and document text are parsed in-process, with no download, OCR or external extraction service. It can be consumed two ways: as a remote MCP server that **Agent Creator** agents call as tools, or as a Builder app whose instructions you call directly from DSUL. The MCP surface groups every operation into **ten entity tools** (`sites`, `drives`, `items`, `search`, `permissions`, `lists`, `directory`, `workbook`, `documents`, `dataset`), each driven by an `action` argument, and runs in the **tenant app-instance context** (it resolves the installing workspace's own credentials). Authentication is per-user and supports several modes:
 
 - **Per-user OAuth2 (central client)** (`oauthCentral`, recommended): one Microsoft Entra OAuth Application is registered once by the platform maintainer; every end user signs in with their own Microsoft account. Nothing to register per tenant: each workspace just installs the app and clicks *Connect*.
 - **Per-user OAuth2 (tenant client)** (`oauth`): paste your own Entra application (client) ID/secret in the connector config app. Each user signs in with their own account against your client (PKCE authorization-code flow).
@@ -68,7 +68,49 @@ This connector is used by four different roles. Jump to the section that matches
   - Sites & files: `Sites.Read.All` (or `Sites.ReadWrite.All` for create/update/move), `Files.Read.All` (or `Files.ReadWrite.All`)
   - Directory (access-aware RAG): `User.Read`, `GroupMember.Read.All` (optional)
   - Sign-in / identity: `openid`, `profile`, `offline_access`
+- To index documents protected by a Microsoft Purview sensitivity label with the connection owner's rights, the delegated permission `user_impersonation` on **Azure Rights Management Services**. See [Rights-Protected Documents](/self-hosting/entreprise/protected-documents#delegated-mode).
+- Optional (OAuth per-user modes): `InformationProtectionPolicy.Read` (delegated), so that the `items` `sensitivityLabels` action also returns each label's name and whether it encrypts the file. See *Sensitivity label names (optional)* in the **Agent builder (Agent Creator)** tab below, under `items`: checking a file's sensitivity label.
 - For the **application (client-credentials)** mode instead, grant the equivalent **application** permissions (e.g. `Sites.Read.All`, `Files.Read.All`) and have a Global Administrator grant admin consent.
+
+<Warning>
+  Every scope listed in the connector's **Scopes** field must be consented on the Entra application in use (admin consent when your tenant requires it). When your tenant does not let users consent themselves, a scope without admin consent makes **every new connection** of the workspace fail. Have it consented in Microsoft Entra first, then add it to the field.
+</Warning>
+
+### Checking requested against granted scopes
+
+Microsoft lists the permissions it actually granted in its answer to every connection. In the OAuth modes, once you are connected, the configuration app compares them with the **Scopes** field:
+
+- **Requested but not granted**: if your last connection predates a change of the list, reconnect. Otherwise Microsoft did not grant these: have a Microsoft 365 administrator consent to them on the Entra application, or remove them from the field, then reconnect.
+- **Granted but not requested**: the application holds these permissions through another consent; the connector does not ask for them.
+- **Granted to the application**: with the `.default` option (below), there is no list to compare, so the configuration app lists what Microsoft granted.
+- Scopes of another Microsoft resource (such as Azure Rights Management) cannot be checked from the Microsoft Graph answer and are listed apart.
+
+The comparison reflects your own last connection: reconnect after changing the field to refresh it.
+
+When a connection fails because a consent is missing or a scope is unknown, the result window stays open instead of closing after a few seconds, and says what to do: which permission is missing (when Microsoft names it), then either have it consented in Microsoft Entra or remove it from the **Scopes** field.
+
+### Your own Entra app: request exactly what it was granted (`.default`)
+
+With **your own Microsoft Entra app** (OAuth2 per-user mode with your client ID), the configuration app offers **Ask for exactly the permissions granted to this Entra application (.default)**. Instead of the Microsoft Graph scopes, the connector then requests `https://graph.microsoft.com/.default`: Microsoft grants everything consented on your application, **write permissions included**. A permission your Microsoft administrator adds later reaches each user at their next connection, without changing anything in Prisme.ai. Nothing else stays in the list: Microsoft refuses a request that mixes `.default` with individual scopes. To keep a permission of another resource, such as `user_impersonation` on Azure Rights Management for protected documents, declare it on your Entra application and consent to it: `.default` then grants it too.
+
+This option is not available with the platform's central client, and a list holding `.default` cannot be saved there: `.default` would request every permission declared on the platform's application, write ones included.
+
+### Restricting the connector to chosen sites (`Sites.Selected`)
+
+`Sites.Read.All` reaches every site of the tenant. To give the connector a handful of sites only, use the `Sites.Selected` **application** permission with the `clientCredentials` mode:
+
+1. On the app registration, grant the `Sites.Selected` application permission (with `Files.Read.All` or `Files.ReadWrite.All` if needed) and have an administrator grant admin consent. On its own, `Sites.Selected` opens no site.
+2. A Microsoft 365 administrator grants the application access **site by site**, with the `read` or `write` role (Microsoft Graph `POST /sites/{site-id}/permissions`, or `Grant-PnPAzureADAppSitePermission`).
+3. In the connector's configuration app, open the **Authentication** tab and go to its **Authorized sites** section. Paste the URL of each granted site, choose its role (read or write), and save. The configuration app resolves each URL and lists, under each line, the sites the service account cannot open.
+
+Once sites are declared:
+
+- The agent only sees the declared sites. Listing sites returns that list, and search runs inside each declared site's default document library.
+- Every call that names a site or a document library outside the list is refused before it reaches Microsoft Graph, with a message naming the authorized sites. A site declared `read` refuses writes; a copy from it into a `write` site is allowed.
+- Microsoft Search (`/search/query`) and the user's personal OneDrive are not available: `Sites.Selected` does not cover them.
+- Search covers the default document library of each site, does not rank results across sites, does not return list items, and returns at most the first 200 hits.
+
+An empty list puts the connector back to the reach of its credential. The declaration also works with a tenant-wide permission, to expose fewer sites than the credential could reach.
 
 The OAuth scopes requested by default are:
 
@@ -92,10 +134,8 @@ https://graph.microsoft.com/User.Read
       <api-url>/workspaces/<workspace-id>/webhooks/oauthCallback
       ```
 
-      (e.g. `https://api.studio.prisme.ai/v2/workspaces/7oQvI6Q/webhooks/oauthCallback` on production).
-
       <Warning>
-        Microsoft Entra rejects redirect URIs that contain a colon in the path, so use the **raw workspace id** of the core SharePoint workspace (`<workspace-id>`, e.g. `7oQvI6Q`), **not** the `slug:sharepoint-next` form used by other connectors. Copy the exact URI from the connector's configuration app, which renders it for you.
+        Microsoft Entra rejects redirect URIs that contain a colon in the path, so use the **raw workspace id** of the core SharePoint workspace (`<workspace-id>`), **not** the `slug:sharepoint-next` form used by other connectors. Copy the exact URI from the connector's configuration app, which renders it for you.
       </Warning>
 
       Add the Microsoft Graph **delegated** permissions listed in *Prerequisites*, create a **client secret** under **Certificates & secrets**, and note the **Application (client) ID**, the **secret value**, and the **Directory (tenant) ID** (or use `common` / `organizations` for multi-tenant).
@@ -138,7 +178,7 @@ https://graph.microsoft.com/User.Read
   </Note>
 
   <Warning>
-    Declaring the capability makes the connector **available**; it does not by itself authorize a specific agent. This connector follows the **tenant-context model**: which agents may actually call it is gated per-workspace by the **authorized-agents allowlist** in the configuration app (see the *Workspace builder* tab). There is also **no OAuth auth-config JSON** to attach in Governance: connect / status / disconnect are handled by the connector's own webhooks, wired automatically.
+    Declaring the capability makes the connector **available**; it does not by itself authorize a specific agent. This connector follows the **tenant-context model**: which agents may actually call it is gated per-workspace by the **authorized-agents allowlist** in the configuration app (see the *Workspace builder* tab). Agents show a **Connect** button only if the catalog entry carries the connector's connect / status / disconnect webhooks in its `auth` block. The configuration app's **Add to catalog** button writes it for you. If you create the entry by hand, paste that block into **Auth Configuration**: the platform adds it later on its own only for a workspace endpoint (ending in `.mcp`), never for the connector's global `/webhooks/mcp` endpoint.
   </Warning>
 </Accordion>
 
@@ -191,7 +231,7 @@ https://graph.microsoft.com/User.Read
         Follow the *Workspace builder* tab: install **SharePoint** in your workspace, open its **Configuration app**, choose the auth mode and connect a Microsoft account.
       </Step>
       <Step title="Allowlist your agent">
-        In that workspace's config app, open **Authorized agents** and tick your agent (the **Install capability** button does this for you).
+        In that workspace's config app, open the **Agents** tab and tick your agent under **Authorized agents** (the **Install capability** button does this for you).
       </Step>
       <Step title="Add the MCP capability to your agent">
         In your agent, add a capability pointing at **your workspace's MCP Endpoint** URL, and set its **Scope** to:
@@ -212,7 +252,7 @@ https://graph.microsoft.com/User.Read
     Whichever option you pick, wiring the capability is not enough: the agent must know the MCP exists and when to use it. Copy-pasteable starter:
 
     ```text
-    You have access to the SharePoint MCP server (tools: sites, drives, items, search, permissions, lists, directory, workbook, documents). Each tool takes an `action` argument. Use it whenever the user asks about SharePoint sites, document libraries, files and folders, SharePoint lists, sharing permissions, or who can access a document. To read a file, list its drive's children, then use the @microsoft.graph.downloadUrl the item exposes (content is not returned inline); for an Excel `.xlsx` file use the `workbook` tool and for a Word `.docx` file use the `documents` tool to read content natively. Prefer calling a tool over guessing, and confirm with the user before any write or destructive action (create, update/move, copy, delete, invite, create link, add/create worksheet or table).
+    You have access to the SharePoint MCP server (tools: sites, drives, items, search, permissions, lists, directory, workbook, documents, dataset). Each tool takes an `action` argument. Use it whenever the user asks about SharePoint sites, document libraries, files and folders, SharePoint lists, sharing permissions, or who can access a document. To read a file, pick the tool by format: a Word `.docx` file with the `documents` tool, an Excel `.xlsx` file with the `workbook` tool, a text file (`.txt`, `.csv`, `.md`, `.json`) with `items` `getContent`, and any other file (PDF, PowerPoint, images) with `items` `attachToChat`, which asks the user to attach it to the conversation. Never try to decode file bytes yourself. Prefer calling a tool over guessing, and confirm with the user before any write or destructive action (create, update/move, copy, delete, invite, create link, add/create worksheet or table).
     ```
 
     <Note>
@@ -220,7 +260,7 @@ https://graph.microsoft.com/User.Read
     </Note>
 
     <Note>
-      **Restricting to read-only (least privilege).** SharePoint tools cover both reads and writes (upload, create, move). The connector already requests **read-only** Graph scopes by default (`Sites.Read.All`, `Files.Read.All`); writes are only possible if you widen the **Scopes** field in the configuration app to `Sites.ReadWrite.All` / `Files.ReadWrite.All`. To keep the connector read-only, simply leave the default read scopes:
+      **Restricting to read-only (least privilege).** SharePoint tools cover both reads and writes (create folders, rename, move, copy, delete, share, edit list items and Excel cells; the connector never uploads file content). The default scopes depend on the OAuth client: with your own Microsoft Entra app, the connector requests **read-only** scopes (`Sites.Read.All`, `Files.Read.All`) unless you widen the **Scopes** field; with the platform's central client, it requests `Sites.ReadWrite.All` and `Files.ReadWrite.All`. To keep the connector read-only, set the read scopes (the **Read-only preset** of the configuration app):
 
       ```text
       offline_access https://graph.microsoft.com/Sites.Read.All https://graph.microsoft.com/Files.Read.All https://graph.microsoft.com/User.Read
@@ -237,13 +277,14 @@ https://graph.microsoft.com/User.Read
     |------|-------------|
     | `sites` | SharePoint sites discovery. Actions: `search`, `get`, `getRoot`, `listSubsites`. |
     | `drives` | Document libraries (drives) of sites and OneDrive. Actions: `listForSite`, `getSiteDefault`, `get`, `getMine`, `listMine`. |
-    | `items` | Files & folders (driveItems). `get` / `listChildren` return a `@microsoft.graph.downloadUrl` (~1h pre-signed); content is not inline. Actions: `listChildren`, `listRootChildren`, `get`, `createFolder`, `update`, `delete`, `copy`, `thumbnails`, `versions`. |
+    | `items` | Files & folders (driveItems): browse, read text files, offer any other file for attachment to the conversation. Actions: `listMyRootChildren`, `listMyChildrenByPath`, `listChildren`, `listRootChildren`, `changes`, `get`, `sensitivityLabels`, `getContent`, `attachToChat`, `createFolder`, `update`, `delete`, `copy`, `thumbnails`, `versions`. |
     | `search` | Microsoft Search across SharePoint / OneDrive. Action: `query`. |
     | `permissions` | Sharing & permissions on driveItems (access-aware RAG). Actions: `list`, `get`, `invite`, `createLink`, `delete`. |
     | `lists` | SharePoint lists and list items. Actions: `listForSite`, `get`, `listItems`, `getItem`, `createItem`, `updateItemFields`, `deleteItem`. |
     | `directory` | Azure AD users & groups: resolve identities and group membership. Actions: `getUser`, `userMemberOf`, `checkUserMemberGroups`, `getGroup`, `groupMembers`. |
     | `workbook` | Read & write Excel `.xlsx` workbooks **natively** via the Microsoft Graph Excel API: no download, no OCR; cells are returned as structured values. Target a file by `driveId` + `itemId`. Actions: `listWorksheets`, `usedRange`, `getRange`, `listTables`, `listTableRows`, `updateRange`, `addTableRow`, `addWorksheet`, `createTable`, `executeFunction`. |
     | `documents` | Read the content of Word `.docx` documents **natively**: no external extraction service, no OCR; parses the OOXML in-process. Target a file by `driveId` + `itemId`. Actions: `getText`, `getStructure`. |
+    | `dataset` | Load a CSV file (`driveId` + `itemId`) into a private, per-user dataset and query it with filters, sorting and pagination without loading the whole file into the conversation. Datasets expire after a sliding retention period (7 days by default, `ttlDays` from 1 to 90, reset on every query). Actions: `ingest`, `query`, `aggregate`, `list`, `drop`. |
 
     ## Output Formats
 
@@ -273,7 +314,8 @@ https://graph.microsoft.com/User.Read
     | `action` | Yes | One of `search`, `get`, `getRoot`, `listSubsites`. |
     | `siteId` | For get/listSubsites | SharePoint site id (`hostname,siteCollectionId,siteId`). |
     | `search` | For search | Keyword to match sites; use `*` to list all. |
-    | `top` / `select` | No | OData `$top` / `$select`. |
+    | `select` | No | For `get`: site properties to return, for example `displayName,webUrl`. |
+    | `top` | No | Maximum number of sites returned by `search`. |
 
     ### drives
 
@@ -292,7 +334,7 @@ https://graph.microsoft.com/User.Read
     | `action` | Yes | One of `listForSite`, `getSiteDefault`, `get`, `getMine`, `listMine`. |
     | `siteId` | For listForSite/getSiteDefault | SharePoint site id. |
     | `driveId` | For get | Drive (document library) id. |
-    | `select` | No | OData `$select`. |
+    | `select` | No | For `listForSite`: drive properties to return, for example `id,name,webUrl`. |
 
     ### items
 
@@ -310,16 +352,63 @@ https://graph.microsoft.com/User.Read
 
     | Parameter | Required | Description |
     |-----------|----------|-------------|
-    | `action` | Yes | One of `listChildren`, `listRootChildren`, `get`, `createFolder`, `update`, `delete`, `copy`, `thumbnails`, `versions`. |
-    | `driveId` | Yes | Drive id (required for all item actions). |
-    | `itemId` | For get/update/delete/copy/thumbnails/versions/listChildren | DriveItem id. |
+    | `action` | Yes | One of `listMyRootChildren`, `listMyChildrenByPath`, `listChildren`, `listRootChildren`, `changes`, `get`, `sensitivityLabels`, `getContent`, `attachToChat`, `createFolder`, `update`, `delete`, `copy`, `thumbnails`, `versions`. |
+    | `driveId` | All actions except `listMyRootChildren`, `listMyChildrenByPath`, and `attachToChat` by `path` | Drive id. |
+    | `itemId` | For get/sensitivityLabels/getContent/attachToChat/update/delete/copy/thumbnails/versions/listChildren | DriveItem id. |
+    | `path` | For listMyChildrenByPath; optional for attachToChat | Path in the signed-in user's own OneDrive, without a leading slash (for example `Documents/Reports`). OAuth modes only. |
     | `parentItemId` | For createFolder | Parent folder item id. |
-    | `top` / `select` / `orderby` / `expand` / `skiptoken` | No | OData query options and pagination. |
+    | `expand` | No | Related data returned with the item. For `get`: `children` (folders only), `listItem` or `listItem($expand=fields)`, `permissions`, `thumbnails`, `versions`. For `listChildren`, `listRootChildren`, `listMyRootChildren` and `listMyChildrenByPath`: `thumbnails`, `listItem` or `listItem($expand=fields)`. Several values are comma-separated. |
+    | `select` | No | DriveItem properties to return, for example `id,name,size,webUrl,lastModifiedDateTime,parentReference`. There is no author, tags or sensitivity label property: use `createdBy` / `lastModifiedBy`, `expand=listItem($expand=fields)` for SharePoint columns, and the `sensitivityLabels` action for labels. |
+    | `orderby` | No | For `listChildren`, `listRootChildren`, `listMyRootChildren` and `listMyChildrenByPath`: `name` or `lastModifiedDateTime`, optionally followed by ` desc`. OneDrive for Business and SharePoint accept no other sort (sorting by `size` returns `501 notSupported`). |
+    | `top` / `skiptoken` | No | Page size and pagination token. |
     | `body` | For createFolder/update/copy | JSON body, e.g. `createFolder` → `{ name, folder: {}, "@microsoft.graph.conflictBehavior" }`; `copy` → `{ parentReference, name }`. |
+
+    When Microsoft Graph refuses a query value that the call sent (an unknown `expand` or `select` value, an unsupported sort or filter), the error returned to the agent lists the values that action accepts, so the agent can correct its call instead of guessing again. This applies to `get`, `changes`, the four listing actions above, and the `lists`, `sites`, `drives` and `directory` actions that take these parameters.
+
+    ### items: checking a file's sensitivity label
+
+    The `sensitivityLabels` action returns the Microsoft Purview sensitivity labels applied to a file (`driveId` + `itemId`). An empty `labels` list means the file carries no label. Each label comes with its `sensitivityLabelId` and how it was applied (`assignmentMethod`). Its name comes too when the permission below is granted. It needs no permission beyond the ones the connector already requests (`Files.Read.All` or `Sites.Read.All`). Microsoft supports it only for file types that can carry a sensitivity label.
+
+    | Error | Meaning |
+    |-------|---------|
+    | 423 `fileDoubleKeyEncrypted` | The file is encrypted with double key encryption: it is protected, and its labels cannot be read. |
+    | 423 `fileDecryptionNotSupported` | Microsoft cannot read this file's labels. |
+    | 423 `fileDecryptionDeferred` | Microsoft has not read the labels yet: try again later. |
+
+    #### Sensitivity label names (optional)
+
+    In the OAuth per-user modes, when the user's connection was granted `InformationProtectionPolicy.Read`, each label also comes with its `name` and `hasProtection` (`true` when the label encrypts the file), read from the Microsoft Purview label catalog (Microsoft Graph beta, global cloud only). Microsoft answers with the labels published to that user, so each user's answers are cached separately, for one hour. Without that permission nothing changes: the label id only, and the catalog is never called. In the application (client-credentials) and access-token modes, label names are not available: the label id only.
+
+    To turn it on, in this order:
+
+    1. In Microsoft Entra, add the delegated Microsoft Graph permission `InformationProtectionPolicy.Read` to the application and consent to it (admin consent when your tenant requires it). With the platform's central client, your tenant's administrator consents to it for the platform application.
+    2. In the connector's configuration app, add **Read sensitivity label names** (`InformationProtectionPolicy.Read`) to the **Scopes** field, then click **Save authentication**. With your own Entra app and the `.default` option, skip this step.
+    3. Each user reconnects their Microsoft account once.
+    4. Verify: ask an agent whether a labelled file is protected. The answer now names the label and says whether it encrypts the file; in the configuration app, `InformationProtectionPolicy.Read` no longer appears under **Requested but not granted**.
+
+    The permission is in no default list and no preset: adding it to the field before it is consented can make every new connection fail.
 
     ### items: reading a file's content
 
-    `get` and `listChildren` return each file's `@microsoft.graph.downloadUrl`, a ~1-hour pre-signed link. Fetch that URL out-of-band to read the bytes; the MCP response never embeds file content inline.
+    Pick the reading path by file format:
+
+    | Format | Tool and action | What the agent receives |
+    |---|---|---|
+    | Word `.docx` | `documents` `getText` (or `getStructure`) | The full plain text, capped at about 200 KB |
+    | Excel `.xlsx` | `workbook` (`listWorksheets`, then `usedRange` or `getRange`) | Cell values as structured data |
+    | Text (`.txt`, `.csv`, `.md`, `.json`, `.html`, `.xml`…) | `items` `getContent` | The decoded text, capped at about 200 KB |
+    | PDF, PowerPoint, images, other binaries | `items` `attachToChat` | An attachment offer that the user approves in the chat |
+
+    `getContent` decides from the file's metadata before downloading anything: a text file comes back as text, and any other file comes back as the same attachment offer as `attachToChat`, never as raw bytes.
+
+    `attachToChat` never downloads the file. It returns a standard MCP `resource_link` whose `uri` is the file's SharePoint web link. Agent Creator then asks the user to approve the attachment; once approved, the file is fetched server-side from its pre-signed download link and indexed in the conversation, exactly like a file the user dropped in the chat. The agent then searches it like any conversation document. Size limits:
+
+    - PDF, PowerPoint and other documents: up to the chat upload limit (`attachment_direct_max_bytes`, 100 MB by default).
+    - Images: 4 MB by default (`attachment_fetch_max_bytes`), because an image is copied into the conversation before the model reads it.
+
+    Above the limit, the attachment is refused and the agent should share the file's SharePoint link (`webUrl`, from `items` `get`) instead. A folder cannot be attached.
+
+    For a complete agent built on these reading paths, with the canvas for producing files, follow the [Office 365 agent tutorial](/resources/tutorials/office-365-agent).
 
     ### lists
 
@@ -341,8 +430,10 @@ https://graph.microsoft.com/User.Read
     | `siteId` | Yes | SharePoint site id. |
     | `listId` | For get/listItems/getItem/createItem/updateItemFields/deleteItem | SharePoint list id. |
     | `itemId` | For getItem/updateItemFields/deleteItem | List item id. |
-    | `expand` | No | OData `$expand`; use `fields` to get column values. |
-    | `select` / `top` / `filter` | No | OData query options. |
+    | `expand` | No | For `listItems` / `getItem`: `fields` (column values), `fields($select=Title,Status)`, `driveItem` (document libraries), and `versions` for `getItem`. For `listForSite` / `get`: `columns`, `contentTypes`, `items` or `items($expand=fields)`, `drive` (document libraries). |
+    | `filter` | No | For `listItems`: a condition on a column through `fields/<InternalName>`, for example `fields/Status eq 'Done'`. Operators: `eq`, `ne`, `lt`, `gt`, `le`, `ge`, `startswith`. On a large list, SharePoint can refuse a filter on a column that is not indexed: list with `expand=fields` and filter the result instead. |
+    | `select` | No | For `listForSite`: list properties to return, for example `id,displayName,webUrl`. Column values are not properties: use `expand=fields`. |
+    | `top` | No | Page size for `listItems`. |
     | `body` | For createItem/updateItemFields | `createItem` → `{ fields: { <Column>: <value> } }`; `updateItemFields` → `{ <Column>: <value> }`. |
 
     ### permissions
@@ -418,6 +509,34 @@ https://graph.microsoft.com/User.Read
     | `itemId` | Yes | DriveItem id of the `.docx` file. |
     | `includeContent` | No (getStructure only) | Include per-element text/runs (default `true`). Ignored by `getText`. |
     | `maxContentLength` | No (getStructure only) | Max characters of text per element (`0` = no per-element cap). |
+
+    ### dataset
+
+    Query a large CSV file without loading it into the conversation: `ingest` it once, then `query` or `aggregate` the returned `datasetId` as often as needed.
+
+    ```json
+    {
+      "name": "dataset",
+      "arguments": {
+        "action": "aggregate",
+        "datasetId": "<dataset-id>",
+        "groupBy": "category",
+        "metric": "count"
+      }
+    }
+    ```
+
+    | Parameter | Required | Description |
+    |-----------|----------|-------------|
+    | `action` | Yes | One of `ingest`, `query`, `aggregate`, `list`, `drop`. |
+    | `driveId` / `itemId` | For ingest | Drive id and DriveItem id of the CSV file. |
+    | `ttlDays` | No (ingest) | Retention in days, from 1 to 90 (default 7). Reset on every query. |
+    | `datasetId` | For query/aggregate/drop | Dataset id returned by `ingest`. |
+    | `filter` | No | Filter on columns: equality, `$gt`, `$lt`, `$gte`, `$lte`, `$in` (non-empty array), `$ne`. |
+    | `sort` / `fields` / `limit` / `page` | No (query) | Sort spec (for example `{ "price_eur": -1 }`), column subset, rows per page (default 50, at most 1200) and 1-based page. |
+    | `groupBy` / `metric` / `metricField` | For aggregate | Column to group on, `count` (default), `sum`, `avg`, `min` or `max`, and the numeric column for the metric. Runs over every row. |
+
+    `list` returns the datasets you own with their source file (`driveId`, `itemId`, `webUrl`), so you can call `ingest` again to refresh one.
   </Tab>
 
   <Tab title="Workspace builder (DSUL)">
@@ -443,7 +562,7 @@ https://graph.microsoft.com/User.Read
     | Auth mode | What you provide | Best for |
     |-----------|------------------|----------|
     | `oauthCentral` | Nothing; just click **Connect** | Workspaces on a platform where the admin set up the central client |
-    | `oauth` | Your own Entra **Application (client) ID + Secret** (+ tenant; redirect URI `<api-url>/workspaces/<your-workspace-id>/webhooks/oauthCallback`) | You manage your own Microsoft Entra OAuth app |
+    | `oauth` | Your own Entra **Application (client) ID + Secret** (+ tenant; redirect URI `<api-url>/workspaces/<your-workspace-id>/webhooks/<app-instance>.oauthCallback`) | You manage your own Microsoft Entra OAuth app |
     | `clientCredentials` | Entra **client ID + secret + tenant** with admin-consented **application** Graph permissions | Server-to-server / back-office, content indexing, no interactive sign-in |
     | `accessToken` | A pre-minted Microsoft Graph **access token** | Short-lived / caller-managed tokens |
 
@@ -457,7 +576,7 @@ https://graph.microsoft.com/User.Read
 
     ## Available Instructions
 
-    Every instruction resolves credentials from the workspace configuration. Operations are grouped by SharePoint resource; the MCP server exposes the same operations behind the nine entity tools (see the *Agent builder* tab). Site ids use the `hostname,siteCollectionId,siteId` format.
+    Every instruction resolves credentials from the workspace configuration. Operations are grouped by SharePoint resource; the MCP server exposes the same operations behind its entity tools (see the *Agent builder* tab). Site ids use the `hostname,siteCollectionId,siteId` format.
 
     ### Sites
 
@@ -610,7 +729,7 @@ https://graph.microsoft.com/User.Read
     **Goal:** index SharePoint documents into a knowledge base so an agent can search their **content**, and keep that base up to date.
 
     <Note>
-      Before a base can be attached, a *Workspace builder* must have installed and configured the SharePoint app in a workspace and connected an account (see the *Workspace builder* tab). Nothing else is needed: the same app instance serves both the agent tools and the sync surface. The **Authorized agents** allowlist does **not** apply here — it gates the connector as an agent *tool*, and has no effect on synchronization.
+      Before a base can be attached, a *Workspace builder* must have installed and configured the SharePoint app in a workspace and connected an account (see the *Workspace builder* tab). The same app instance serves both the agent tools and the sync surface. If the endpoints of that workspace are not public, its owner also lets Knowledge Sync call the connector: in **Imports**, open the app and click **Grant access**. This lets Knowledge Sync call the connector for the bases it feeds: to synchronize them, to browse the sources and to check what readers may access. Synchronizations run without a signed-in user, even the ones you start yourself, so without it they are refused. The connector applies its own checks either way. The **Authorized agents** allowlist does **not** apply here — it gates the connector as an agent *tool*, and has no effect on synchronization.
     </Note>
 
     ## What can be synced
@@ -674,7 +793,7 @@ https://graph.microsoft.com/User.Read
     | Moment | Acts as | Authorized by |
     |--------|---------|---------------|
     | Attaching the connection, browsing the tree | You | Your **role on the workspace** holding the connector's configuration — the right to read that workspace is the right to read this SharePoint through it |
-    | A scheduled sync run | No user at all | The calling workspace must be listed in `knowledgeSync.trustedCallers`; the Knowledge Sync workspace ships there by default |
+    | A scheduled sync run | No user at all | The calling workspace must be the platform's Knowledge Sync workspace. This trusted caller is fixed by the app and cannot be changed in the instance configuration |
     | Answering a reader's question | The reader | A live per-reader access check (`items` / `checkAccess`) against Microsoft Graph |
 
     <Note>
@@ -733,13 +852,14 @@ The answers that hold for every connector (agent access, shared knowledge bases,
 | Authentication family | Delegated OAuth (Microsoft Entra, authorization code with PKCE): each user connects their own Microsoft 365 account. An app-only mode (`clientCredentials`) also exists. |
 | Production modes | `oauthCentral` or `oauth` |
 | Modes to avoid in production | `accessToken` (testing only, and a Graph access token expires after about an hour). `clientCredentials` acts as the application, not as the user: avoid it when per-user permissions are required. |
-| Read-only scopes | `offline_access`, `User.Read`, `Sites.Read.All`, `Files.Read.All` (the **Read-only preset** of the configuration app). The default scopes include `Sites.ReadWrite.All` and `Files.ReadWrite.All`. |
+| Read-only scopes | `offline_access`, `User.Read`, `Sites.Read.All`, `Files.Read.All` (the **Read-only preset** of the configuration app). These are the default with your own Microsoft Entra app; the platform's central client requests `Sites.ReadWrite.All` and `Files.ReadWrite.All` by default. |
+| Site perimeter | Optional list of authorized sites, from the **Authorized sites** section of the **Authentication** tab. Calls outside the list are refused before they reach Microsoft Graph. Pairs with the `Sites.Selected` application permission. |
 | Agent allowlist | Yes, on the tenant endpoint (empty at installation). The global endpoint accepts every agent. |
 | Per-reader access control on knowledge bases | Yes: each file is checked against the reader's own Microsoft 365 connection, even when the base is synchronized in `clientCredentials` mode. |
-| Outbound hosts | `graph.microsoft.com`, `login.microsoftonline.com` {/* REVIEW: attachDriveItemToChat hands the pre-signed `@microsoft.graph.downloadUrl` (a SharePoint host) to the chat; confirm whether the platform fetches it server-side, which would add the tenant's SharePoint host to egress */} |
+| Outbound hosts | `graph.microsoft.com`, `login.microsoftonline.com`, and your tenant's SharePoint hosts (for example `contoso.sharepoint.com`, and `contoso-my.sharepoint.com` for OneDrive files): when a user approves an attachment, the platform fetches the file server-side from its pre-signed download link. |
 | Audit events | None specific to this connector |
 
-With the read-only scopes, Microsoft refuses every upload, copy, delete, sharing link and list item change. `Sites.Read.All` and `Files.Read.All` still reach every site and file the user can open: the configuration app offers no scope that limits the connector to chosen sites. In `clientCredentials` mode, the application permissions apply to every site of the tenant, whoever calls the agent.
+With the read-only scopes, Microsoft refuses every folder creation, rename, move, copy, delete, sharing link, list item change and Excel cell write. `Sites.Read.All` and `Files.Read.All` still reach every site and file the user can open: no scope limits them to chosen sites. To do that, declare the authorized sites (see [Restricting the connector to chosen sites](#restricting-the-connector-to-chosen-sites-sites-selected)). In `clientCredentials` mode, the application permissions apply to every site of the tenant, whoever calls the agent.
 
 ---
 
@@ -756,13 +876,22 @@ With the read-only scopes, Microsoft refuses every upload, copy, delete, sharing
 
 ### Common Issues
 
-**"This agent is not authorized to use this connector"**: The calling agent is not in the allowlist. Open the configuration app → **Authorized agents** → tick this agent (or enable **Allow all agents**) and Save.
+**"This agent is not authorized to use this connector"**: The calling agent is not in the allowlist. Open the configuration app, then the **Agents** tab, and tick this agent under **Authorized agents** (or enable **Allow all agents**) and Save.
 
 **"The calling agent could not be identified"**: The MCP capability *Scope* does not declare `agent_id`, so Agent Creator never injects the agent identity. Set the Scope to `context_id,agent_id,user_id` on the capability, then allow the agent in the config app.
 
 **"Microsoft Graph is not connected for this user"**: No per-user OAuth token. Open the configuration app (OAuth mode) and click **Connect**, or use the agent's connect flow.
 
+**Every new connection fails after a scope was added**
+- *Symptom*: the connection window shows "Connection failed" with `AADSTS65001` or `AADSTS90094` (consent missing), or `AADSTS650053` (scope unknown to the application), and names the scope when Microsoft does.
+- *Cause*: a scope of the **Scopes** field has no consent on the Entra application, and your tenant does not let users consent themselves; or the scope is misspelled or not declared on the application.
+- *Who fixes it*: a Microsoft 365 administrator (consent), or the workspace administrator (the **Scopes** field).
+- *Resolution*: have the scope consented on the Entra application in Microsoft Entra, or remove it from the **Scopes** field and click **Save authentication**.
+- *Verify*: reconnect, then make sure the scope no longer appears under **Requested but not granted** in the configuration app.
+
 **"Microsoft Graph token refresh failed … must reconnect"**: The stored refresh token was revoked or expired (Microsoft Entra invalidated it, or it aged past its limit). The connection is dropped automatically; the user must reconnect from the config app.
+
+**"Microsoft 365 connection was replaced while this token was being renewed. Retry — no reconnection needed."**: The user connected again while a request still held the previous token, and Microsoft Entra refused that previous token. The newer connection is kept, so nothing needs fixing: retry the request, it runs on the new connection.
 
 **"Microsoft Graph not authenticated" / "OAuth is not configured"**: Neither a tenant OAuth client nor the central platform client is available. Set the client ID/secret/tenant in the config app, or ask the platform maintainer to provision the central Entra OAuth client.
 
@@ -770,7 +899,7 @@ With the read-only scopes, Microsoft refuses every upload, copy, delete, sharing
 
 **"Site not found"**: The site id format is `hostname,siteCollectionId,siteId`. Use `sites` `search` (or Graph Explorer) to find the correct id.
 
-**Microsoft Entra redirect URI rejected**: Entra rejects a colon in the redirect URI path. Register the redirect URI with the workspace's **raw id** (`/workspaces/<workspace-id>/webhooks/oauthCallback`), not the `slug:` form; copy the exact value from the config app.
+**Microsoft Entra redirect URI rejected**: Entra rejects a colon in the redirect URI path. Register the redirect URI with the workspace's **raw id**, not the `slug:` form: `/workspaces/<core-workspace-id>/webhooks/oauthCallback` for the platform client, `/workspaces/<your-workspace-id>/webhooks/<app-instance>.oauthCallback` for your own Entra app. Copy the exact value from the config app.
 
 ## External Resources
 

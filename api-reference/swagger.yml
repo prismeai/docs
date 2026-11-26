@@ -2,7 +2,18 @@ openapi: '3.0.0'
 info:
   version: 1.0.0
   title: Prisme.ai APIs
-  description: Prisme.ai APIs specifications
+  description: |
+    Prisme.ai APIs specifications
+
+    **Active organization.** Requests run in the context of one organization of
+    the caller. It is chosen, by priority: the organization in the path
+    (`/v2/orgs/{orgSlug}/...`), the organization of an organization API key, the
+    `x-prismeai-org-slug` request header, then the caller's default organization.
+    Send `x-prismeai-org-slug` with every request to pick the organization
+    explicitly: the API answers 403 unless the caller is a member of that
+    organization and it is active (platform admins may target any existing
+    organization, suspended ones included). Responses echo the resolved
+    organization in `x-prismeai-org-slug`.
   termsOfService: https://www.prisme.ai/mentions-legales
   contact:
     name: Prisme.ai Support Team
@@ -41,6 +52,20 @@ components:
     OpenID:
       type: openIdConnect
       openIdConnectUrl: /oidc/.well-known/openid-configuration
+
+  parameters:
+    ActiveOrgSlugHeader:
+      name: x-prismeai-org-slug
+      in: header
+      required: false
+      description: >-
+        Active organization of the request, accepted on every endpoint.
+        Overrides the caller's default organization, but not the organization
+        named in the path nor the one of an organization API key. 403 when the
+        caller may not use this organization.
+      schema:
+        type: string
+        pattern: '^[\w.-]{1,128}$'
 
   schemas:
     PatternName:
@@ -807,7 +832,10 @@ components:
         registerWorkspace:
           type: boolean
           description: 'If true, make this workspace metadata available to all workspaces
-            with this variable : {{global.workspacesRegistry[WORKSPACE_SLUG]}}'
+            with this variable : {{global.workspacesRegistry[WORKSPACE_SLUG]}}.
+            Reserved to platform administrators, as is changing the slug of a
+            registered workspace: for other users, both are ignored and their
+            current values kept.'
         repositories:
           type: object
           description: 'Remote versioning repositories'
@@ -983,6 +1011,46 @@ components:
           permissions:
             $ref: '#/components/schemas/PermissionsMap'
 
+    SecureSecretListing:
+      type: object
+      description: An encrypted secret of a workspace, by its name. Never its value.
+      required:
+        - name
+      properties:
+        name:
+          type: string
+        createdAt:
+          type: string
+        updatedAt:
+          type: string
+        expiresAt:
+          type: string
+
+    SecureSecretRenameResult:
+      type: object
+      required:
+        - from
+        - to
+        - status
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        status:
+          type: string
+          description: '`renamed`; `already_renamed` when no secret is named `from` any
+            more and one is named `to`, as when the same rename is sent again;
+            `not_found` when no secret is named `from` nor `to`; `conflict` when
+            a secret is already named `to`, or `from` is `to`; `error` when this
+            rename failed, the others going on'
+          enum:
+            - renamed
+            - already_renamed
+            - not_found
+            - conflict
+            - error
+
     WorkspaceSystemSecrets:
       type: object
       properties:
@@ -1004,6 +1072,7 @@ components:
         - required: ['events']
         - required: ['schedules']
         - required: ['endpoint']
+        - required: ['ws']
         - {}
       properties:
         events:
@@ -1021,6 +1090,29 @@ components:
                 name by default'
             - type: string
               example: 'Slug name'
+        ws:
+          type: object
+          description: 'Serves this automation on WSS
+            /v2/workspaces/:workspaceId/ws/<path>. A native module handles the
+            connection and runs the automation once per message it produces.'
+          required: ['path', 'module']
+          additionalProperties: false
+          properties:
+            path:
+              type: string
+              maxLength: 256
+              example: 'v1/agents/:agent_id'
+            module:
+              type: string
+              maxLength: 64
+              example: voice
+            parameters:
+              type: object
+              additionalProperties: true
+              description: 'Module parameters, such as the slugs of its hook automations. The
+                session hook of the voice module returns provider keys in
+                stt.headers and tts.headers: its output schema must declare
+                redact: true on them, or the session is refused.'
 
     Schedules:
       type: array
@@ -1931,6 +2023,37 @@ components:
                 that keeps sending is never interrupted. Defaults to
                 FETCH_HEADERS_TIMEOUT / FETCH_BODY_TIMEOUT.'
               type: number
+            redirect:
+              description: 'How HTTP redirects (3xx) are handled. "follow" (default) follows
+                them transparently. "manual" returns the 3xx response itself,
+                not treated as an error, with its "location" header readable
+                through outputMode detailed_response. "error" fails the fetch
+                with error "UnexpectedRedirect" when a redirect is received. In
+                "manual" mode the automation decides where the next request
+                goes, on the strength of a value sent by the remote server:
+                validate "location" before following it (scheme, host, refuse
+                the platform own origin) and do not replay credentials
+                (Authorization, cookies, API keys) to another origin.'
+              type: string
+              default: follow
+              enum:
+                - follow
+                - manual
+                - error
+            maxResponseSize:
+              description: 'Maximum response body size, in bytes, counted after decompression.
+                Reading stops as soon as the limit is crossed and the fetch
+                fails with error "ResponseTooLarge" (response status and headers
+                kept, no body), except for a 3xx or a retried status whose
+                oversized body is just dropped. When set, a streamed response
+                (text/event-stream, AWS event stream, status below 400) is
+                refused: the fetch fails with error "StreamResponseRefused"
+                (response status and headers kept, no body, connection closed).
+                It cannot be combined with "stream" either. Bounds bytes, not
+                duration: a slow server is only bounded by "timeout" and the
+                execution. Not applied to direct calls of a workspace webhook.'
+              type: number
+              minimum: 1
             output:
               type: string
               description: Name of the variable which will hold the result
@@ -2382,6 +2505,13 @@ components:
           type: boolean
           description: Whether this provider is active (default true). Disabled providers
             are not registered as passport strategies.
+        hideOnLogin:
+          type: boolean
+          description: >-
+            Do not show this provider as a button on the sign-in page (default
+            false). It keeps working for direct login, email discovery and token
+            exchange. This is not access control: anyone who knows the slug can
+            still start a login with it.
         meta:
           type: object
           additionalProperties: true
@@ -4123,11 +4253,11 @@ components:
             category:
               type: string
               description: "Entity category: org, member, role, group, apikey, invite,
-                subscription"
+                subscription, legal"
             action:
               type: string
               description: "Action performed: created, updated, deleted, revoked, rotated,
-                joined, members_added, member_removed"
+                joined, members_added, member_removed, acknowledged"
             orgSlug:
               type: string
             target:
@@ -5881,6 +6011,114 @@ components:
             event:
               $ref: '#/components/schemas/PrismeEvent'
 
+    EndedVoiceTurns:
+      type: object
+      description: 'Timings of one voice relay turn. Durations only, never audio nor text.'
+      required:
+        - type
+        - payload
+      properties:
+        type:
+          type: string
+          example: runtime.voice.turns.ended
+          enum:
+            - runtime.voice.turns.ended
+        payload:
+          type: object
+          required:
+            - session_id
+            - response_id
+            - agent_id
+            - status
+            - done_ms
+            - sentences
+            - audio_bytes_out
+          properties:
+            session_id:
+              type: string
+            response_id:
+              type: string
+            agent_id:
+              type: string
+            status:
+              type: string
+              enum:
+                - completed
+                - cancelled
+                - failed
+            reason:
+              type: string
+              description: 'Why the turn was cancelled or failed (turn_detected,
+                user_continued, client_cancelled, speech_error, agent_error,
+                not_understood…)'
+            transcript_ms:
+              type: number
+              description: 'From the end of the user speech to the transcript'
+            first_token_ms:
+              type: number
+            first_sentence_ms:
+              type: number
+            first_audio_ms:
+              type: number
+            done_ms:
+              type: number
+            sentences:
+              type: number
+            audio_bytes_out:
+              type: number
+            fillers:
+              type: number
+              description: 'Expressions said while the agent worked, not counted in sentences
+                nor audio_bytes_out'
+            tools:
+              type: number
+              description: 'Tools the agent started in this turn'
+            first_tool_ms:
+              type: number
+
+    EndedVoiceSessions:
+      type: object
+      description: 'What a voice relay session consumed with the providers. Durations
+        and counts only, never audio nor text.'
+      required:
+        - type
+        - payload
+      properties:
+        type:
+          type: string
+          example: runtime.voice.sessions.ended
+          enum:
+            - runtime.voice.sessions.ended
+        payload:
+          type: object
+          required:
+            - session_id
+            - agent_id
+            - duration_ms
+            - stt_audio_ms
+            - tts_characters
+          properties:
+            session_id:
+              type: string
+            agent_id:
+              type: string
+            stt_model:
+              type: string
+            duration_ms:
+              type: number
+            stt_audio_ms:
+              type: number
+              description: 'Audio sent to transcription'
+            tts_characters:
+              type: number
+              description: 'Characters sent to synthesis'
+            tts_voice:
+              type: string
+            deadline_ms:
+              type: number
+              description: 'Deadline the session hook gave (after_ms), applied or not: what a
+                quota reserved'
+
     FailedFetch:
       type: object
       required:
@@ -6931,7 +7169,8 @@ paths:
                           type: string
                   providers:
                     type: array
-                    description: Globally available SSO providers
+                    description: SSO providers shown as sign-in buttons (enabled, without `domains`
+                      nor `hideOnLogin`)
                     items:
                       type: object
                       required:
@@ -7290,13 +7529,87 @@ paths:
         '302':
           description: Redirection response
 
+  /v2/workspaces/{workspaceId}/ws/{automationPath}*:
+    get:
+      summary: Open a WebSocket on a `when.ws` trigger
+      description: 'WebSocket upgrade. The credential comes from the Authorization
+        header (Bearer), the token sub-protocol
+        `openai-insecure-api-key.<token>` (browsers, which cannot set the
+        header; `realtime` is accepted alongside it) or the access-token cookie,
+        never from the query string. The cookie only counts from a page the
+        api-gateway CORS rule allows. The native module named by the trigger
+        handles the connection. A runtime replica that is full, a workspace past
+        its share of the connections, or a module turned off accept the
+        connection, send an `error` event (code `too_many_connections`,
+        `workspace_share_reached` or `module_disabled`) and close it with `1013`
+        (Try Again Later): a browser never sees the HTTP status of a refused
+        upgrade.'
+      operationId: openWorkspaceWebsocket
+      tags:
+        - 'Prisme.ai Runtime'
+      parameters:
+        - name: workspaceId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: automationPath
+          in: path
+          required: true
+          description: 'The path declared in when.ws.path, with its parameters (e.g.
+            v1/agents/agent_x). Can contain slashes.'
+          schema:
+            type: string
+        - name: org
+          in: query
+          description: 'Active organization of the connection: its governance applies, and
+            it pays'
+          schema:
+            type: string
+            maxLength: 128
+        - name: language
+          in: query
+          description: 'voice module: ISO-639-1 language of the user speech'
+          schema:
+            type: string
+            maxLength: 16
+        - name: context
+          in: query
+          description: 'voice module: conversation to resume (contextId), a new one
+            otherwise'
+          schema:
+            type: string
+            maxLength: 128
+        - name: rate
+          in: query
+          description: 'voice module: speech rate of the answers, a multiplier of the
+            voice''s own (0.5 to 2)'
+          schema:
+            type: string
+            maxLength: 8
+      responses:
+        '101':
+          description: Switching protocols (also for a connection turned away with 1013,
+            see above)
+        '400':
+          description: Invalid org parameter, path parameter or context
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden (a cookie from a page the CORS rule does not allow, or an
+            organization the user is not a member of)
+        '404':
+          description: No such trigger
   /v2/me:
     get:
       summary: Get My Profile
-      description: Retrieve current authenticated user
+      description: Retrieve current authenticated user, in the context of the active
+        organization
       operationId: getMyProfile
       tags:
         - API Gateway
+      parameters:
+        - $ref: '#/components/parameters/ActiveOrgSlugHeader'
 
       responses:
         '200':
@@ -8000,6 +8313,98 @@ paths:
               schema:
                 $ref: '#/components/schemas/ForbiddenError'
 
+  /v2/orgs/{orgSlug}/app-modals/{appSlug}/acknowledgements:
+    post:
+      summary: Acknowledge App Modal
+      description: >-
+        Records in the organization audit log (category legal, action
+        acknowledged) that the current user acknowledged the warning modal
+        configured for an app in the organization branding (appModals). The
+        client sends the version it displayed, which must be the one currently
+        configured (409 otherwise). Any member can call it, for themselves only;
+        a platform administrator who is not a member of the organization is
+        answered without a record. Rate limited per user.
+      operationId: acknowledgeAppModal
+      tags:
+        - Organizations
+      parameters:
+        - name: orgSlug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: appSlug
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: ^[A-Za-z0-9_-]+$
+            maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - version
+              additionalProperties: false
+              properties:
+                version:
+                  type: integer
+                  minimum: 1
+                  description: Version of the modal the user was shown and acknowledged
+      responses:
+        '200':
+          description: Acknowledgement handled
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - appSlug
+                  - version
+                  - recorded
+                properties:
+                  appSlug:
+                    type: string
+                  version:
+                    type: integer
+                  recorded:
+                    type: boolean
+                    description: False for a platform administrator who is not a member of the
+                      organization
+        '401': *AuthenticationError
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ForbiddenError'
+        '404':
+          description: >-
+            No modal configured for this app in the organization, with error
+            `AppModalNotFoundError`. A 404 with any other error means the route
+            itself is unknown to this gateway.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObjectNotFoundError'
+        '409':
+          description: The modal configured now is not the version the user was shown
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericError'
+        '429':
+          description: Too many acknowledgements from this user (RATE_LIMIT_APP_MODAL_ACK
+            per minute)
+        '503':
+          description: The acknowledgement could not be recorded, the client may retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericError'
   /v2/orgs/{orgSlug}/members:
     post:
       summary: Add Org Members
@@ -10593,7 +10998,11 @@ paths:
   /v2/user/active-org:
     put:
       summary: Set Active Org
-      description: Set the active organization for the current session
+      description: >-
+        Deprecated: send the `x-prismeai-org-slug` header with each request
+        instead. Sets the default organization of the current session, shared by
+        every tab and device using it.
+      deprecated: true
       operationId: setActiveOrg
       tags:
         - API Gateway
@@ -13544,13 +13953,69 @@ paths:
           required: true
           schema:
             type: string
+        - &SECURE_SECRETS_API_VERSION
+          name: apiVersion
+          in: query
+          description: 'With `secureSecrets`, works on the encrypted secrets of the
+            workspace (`scope: workspace`) instead of its secrets: a page of
+            their names and dates, sorted by name, never their values. Owners
+            only.'
+          schema:
+            type: string
+            enum:
+              - secureSecrets
+        - &SECURE_SECRETS_PREFIX
+          name: prefix
+          in: query
+          description: 'With `apiVersion=secureSecrets`: only the names starting with this
+            literal prefix'
+          schema:
+            type: string
+            maxLength: 255
+        - &SECURE_SECRETS_INCLUDE_APPS
+          name: includeApps
+          in: query
+          description: 'With `apiVersion=secureSecrets`: also the secrets of the installed
+            apps, named `app:…`. They are left out otherwise, unless `prefix`
+            itself starts with `app:`.'
+          schema:
+            type: boolean
+        - name: page
+          in: query
+          description: 'With `apiVersion=secureSecrets`: page number, from 0'
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 100000
+        - name: limit
+          in: query
+          description: 'With `apiVersion=secureSecrets`: page size, 50 by default'
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
       responses:
         '200':
-          description: Success Response
+          description: 'The secrets of the workspace, or with `apiVersion=secureSecrets`,
+            a page of its encrypted secrets. Names reserved for the platform
+            (`prismeai_`) are never listed, nor expired secrets.'
+          headers:
+            X-Has-More:
+              description: 'With `apiVersion=secureSecrets`: `true` when another page follows,
+                `false` on the last one'
+              schema:
+                type: string
+                enum:
+                  - 'true'
+                  - 'false'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/WorkspaceSecrets'
+                oneOf:
+                  - $ref: '#/components/schemas/WorkspaceSecrets'
+                  - type: array
+                    items:
+                      $ref: '#/components/schemas/SecureSecretListing'
         '404':
           description: Object not found
           content:
@@ -13638,6 +14103,163 @@ paths:
       requestBody: *PATCH_BODY
       responses: *PATCH_RESPONSES
 
+    delete:
+      summary: Delete Workspace Encrypted Secrets By Prefix
+      description: 'Delete the encrypted secrets of the workspace (`scope: workspace`)
+        whose names start with a prefix, among those the caller may delete: the
+        first 500 by name, expired ones included. Send the same call again while
+        `hasMore` is `true`. Names reserved for the platform (`prismeai_`) are
+        never deleted, and a prefix starting with it is refused. Owners only.'
+      operationId: deleteWorkspaceSecureSecrets
+      tags:
+        - 'Secrets'
+      parameters:
+        - name: 'workspaceId'
+          in: 'path'
+          description: 'Workspace id'
+          required: true
+          schema:
+            type: string
+        - <<: *SECURE_SECRETS_API_VERSION
+          required: true
+          description: 'Must be `secureSecrets`'
+        - <<: *SECURE_SECRETS_PREFIX
+          required: true
+          description: 'Literal prefix of the names to delete'
+        - *SECURE_SECRETS_INCLUDE_APPS
+      responses:
+        '200':
+          description: Success Response
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - deleted
+                properties:
+                  deleted:
+                    type: array
+                    description: Names of the deleted secrets
+                    items:
+                      type: string
+                  hasMore:
+                    type: boolean
+                    description: More secrets under this prefix are left to delete, by the same call
+        '400':
+          description: Bad parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BadParametersError'
+        '401':
+          description: AuthenticationError
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthenticationError'
+        '403':
+          description: Bad permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ForbiddenError'
+        '404':
+          description: Object not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObjectNotFoundError'
+
+  /v2/workspaces/{workspaceId}/security/secrets/rename:
+    post:
+      summary: Rename Workspace Encrypted Secrets
+      description: >-
+        Rename encrypted secrets of the workspace (`scope: workspace`), up to
+        100 per call. Only their names change: values, versions and expiry dates
+        are kept. Each one is renamed on its own, if no secret already bears its
+        new name, and gets its own status: one failing does not undo nor stop
+        the others, and the same call can be sent again. A name may enter or
+        leave `app:<source workspace id>:`, as when an app's source workspace
+        changes: the secret then belongs to the app its new name designates.
+        Names reserved for the platform (`prismeai_`) are refused. Platform
+        administrators only.
+      operationId: renameWorkspaceSecureSecrets
+      tags:
+        - 'Secrets'
+      parameters:
+        - name: 'workspaceId'
+          in: 'path'
+          description: 'Workspace id'
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - renames
+              properties:
+                renames:
+                  type: array
+                  description: From 1 to 100 renames, applied in this order. Past 100, the call is
+                    refused.
+                  minItems: 1
+                  items:
+                    type: object
+                    required:
+                      - from
+                      - to
+                    properties:
+                      from:
+                        type: string
+                        minLength: 1
+                        maxLength: 255
+                      to:
+                        type: string
+                        minLength: 1
+                        maxLength: 255
+      responses:
+        '200':
+          description: One result per rename, in the order asked
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - results
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SecureSecretRenameResult'
+        '400':
+          description: Bad parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BadParametersError'
+        '401':
+          description: AuthenticationError
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthenticationError'
+        '403':
+          description: Bad permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ForbiddenError'
+        '404':
+          description: Object not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObjectNotFoundError'
+
   /v2/workspaces/{workspaceId}/security/secrets/{secretName}:
     delete:
       summary: Delete Workspace Secret
@@ -13654,10 +14276,15 @@ paths:
             type: string
         - name: 'secretName'
           in: 'path'
-          description: 'Automation slug'
+          description: 'Secret name'
           required: true
           schema:
             type: string
+        - <<: *SECURE_SECRETS_API_VERSION
+          description: 'With `secureSecrets`, deletes the encrypted secret of the
+            workspace (`scope: workspace`) with this name, `app:` ones included,
+            instead of its secret. Names reserved for the platform (`prismeai_`)
+            are refused. Owners only.'
       responses:
         '200':
           description: Success Response

@@ -8,7 +8,7 @@ description: "Intercept the agent pipeline at lifecycle events to inspect, modif
 Typical uses: PII redaction, toxicity / classification blocking, citation enforcement, file MIME or watermark checks, antivirus scanning, and the **client-side file-classification gate** (block a document before it ever leaves the browser).
 
 <Note>
-Hooks exist at three levels: **agent**, **org**, and **platform**. They are merged (agent ∪ org ∪ platform). The agent UI manages the agent's own hooks and shows org/platform hooks as **read-only**. An org/platform hook can be marked **immutable** so it always applies and cannot be disabled or overridden below.
+Hooks exist at three levels: **agent**, **org**, and **platform**. They are merged by `id`: for the same `id`, the agent's hook wins over the org's, which wins over the platform's. The agent UI manages the agent's own hooks only. An org/platform hook can be marked **immutable** so it always applies and cannot be disabled or overridden below, on every surface except the embedded chat, which applies the agent's hooks only; see [Org & platform hooks](#org--platform-hooks).
 </Note>
 
 ## How a hook works
@@ -86,7 +86,7 @@ Reference a Builder automation by `workspace_slug` + `automation_slug` instead o
 
 ### `client`: declarative browser policy (file gate)
 
-A `client` hook is evaluated **in the browser** against a file's extracted metadata, before any upload. No external call, no third-party JavaScript; see [The client-side file gate](#the-client-side-file-gate). For `client` targets `mode` is ignored (it is always a synchronous, in-browser check) and the only valid event is `before_upload`.
+A `client` hook is evaluated **in the browser** against a file's extracted metadata, before any upload. No external call, no third-party JavaScript; see [The client-side file gate](#the-client-side-file-gate). For `client` targets `mode` is ignored (it is always a synchronous, in-browser check) and the only valid event is `before_upload`. Besides its `policy`, the target can limit the hook to some file types, select the sensitivity label of one tenant, and decide what happens to files the browser cannot read; see [Target fields](#target-fields).
 
 ## Execution modes
 
@@ -306,6 +306,13 @@ The most common `client` hook is a **file-classification gate**: read a document
   "events": ["before_upload"],
   "target": {
     "type": "client",
+    "applies_to": [
+      "application/vnd.openxmlformats-officedocument.*",
+      "application/msword",
+      "application/vnd.ms-excel",
+      "application/vnd.ms-powerpoint"
+    ],
+    "on_unreadable": "deny",
     "policy": [
       {
         "property": "custom.Classification",
@@ -319,6 +326,21 @@ The most common `client` hook is a **file-classification gate**: read a document
   "enabled": true
 }
 ```
+
+This gate checks Office documents only: a PDF or an image goes through, and an Office file the browser cannot read (a legacy `.doc`, `.xls` or `.ppt`, an Outlook `.msg`, or a `.docx`, `.xlsx` or `.pptx` encrypted by its label) is refused.
+
+### Target fields
+
+A `client` target takes these fields:
+
+| Field | Description | Default |
+|-------|-------------|---------|
+| `policy` | The [rules](#policy-rules) the file must satisfy: 1 to 32 rules. | - |
+| `applies_to` | MIME types this hook checks, case-insensitive. A trailing `*` matches a prefix (`application/vnd.openxmlformats-officedocument.*`); `*` is allowed only as the last character, and whitespace not at all. A file of another type skips this hook. Up to 32 patterns of up to 128 characters. | Every file (`[]` counts as absent) |
+| `mip_tenant_id` | Microsoft Entra tenant GUID, without braces. The hook only sees the MIP sensitivity label set by that tenant (see below). | The file's first label (`""` counts as absent) |
+| `on_unreadable` | `deny` refuses a file the browser cannot read, `allow` lets this hook skip it; see [Files the browser cannot read](#files-the-browser-cannot-read). | `deny` |
+
+The browser types each file from its bytes before any hook runs, so a renamed file is matched on what it really is. When the bytes have no known signature (plain text, CSV), the type the browser declares from the file extension is used, or `application/octet-stream` when it declares none; a `.csv` declared as `application/vnd.ms-excel`, as Windows does when Excel is installed, is typed `text/csv`. Office files stored in an OLE container keep their declared type: `application/msword` (`.doc`), `application/vnd.ms-excel` (`.xls`), `application/vnd.ms-powerpoint` (`.ppt`), `application/vnd.ms-outlook` (`.msg`), and the OOXML type of an encrypted `.docx`, `.xlsx` or `.pptx`. An OLE file declared without a type or as `application/octet-stream` is typed from its `.doc`, `.xls`, `.ppt` or `.msg` extension; any other file in an OLE container is typed `application/x-cfb`. Whatever its type, a file in an OLE container also matches every `applies_to` pattern that matches the type of a `.doc`, `.xls`, `.ppt`, `.msg`, `.docx`, `.xlsx` or `.pptx`, so renaming an Office file does not take it out of a hook's scope. An XML file keeps a declared `+xml` type (`image/svg+xml`) or `text/xml`. Rules read this same type as `file.type`.
 
 ### Policy rules
 
@@ -336,16 +358,19 @@ Rules are evaluated with **AND** semantics: the first rule the file does not sat
 `in` / `equals` / `matches` / `exists` are **fail-closed**: a missing property fails the rule, so an unmarked document is blocked by a `deny` rule. `not_in` is **fail-open** (nothing to forbid when the property is absent); pair it with an `exists` rule to also block unmarked files.
 </Note>
 
+A hook is misconfigured when its `policy` is not a list or holds a malformed rule (a `property` that is not a string, an unknown `operator`, an `on_fail` other than `allow` / `deny`, an `allowed` that is not a list), when an `applies_to` pattern has a `*` before its last character, or when its `mip_tenant_id` is not a string. It then refuses every file it targets, with a message saying the file policy is misconfigured; with a misplaced `*`, that is every file. A missing, `null` or empty `policy`, or `events` that is not a list holding `before_upload`, leaves the hook out instead. The agent editor and the Governance API reject all these hooks; the refusal covers the ones written another way, such as directly in the org settings.
+
 ### Metadata namespaces
 
 The extractor flattens each file's metadata into namespaced keys you target with `property`:
 
 | Prefix | Source | Examples |
 |--------|--------|----------|
-| `file.*` | Always present (the `File` object) | `file.name`, `file.type`, `file.size` |
+| `file.*` | Always present (the `File` object) | `file.name`, `file.type`, `file.size`, `file.readable` |
 | `custom.*` | Office `docProps/custom.xml` (where classification tools like TITUS write markings), and ODF `meta.xml` user-defined fields (`.odt`/`.ods`/`.odp`, incl. LibreOffice TSCP/BAILS) | `custom.Classification`, `custom.TitusGUID`, `custom.urn:bails:IntellectualProperty:BusinessAuthorizationCategory:Name` |
 | `core.*` / `app.*` | Office core / app properties | `core.title`, `app.Company` |
-| `info.*` / `xmp.*` | PDF info dictionary / XMP | `info.Subject`, `info.Keywords` |
+| `info.*` | PDF info dictionary, custom entries included (where classification tools write markings in a PDF); a custom entry never replaces a standard one | `info.Subject`, `info.Keywords`, `info.Classification` |
+| `xmp.*` | PDF XMP packet, property names in lowercase | `xmp.pdf:keywords`, `xmp.dc:format` |
 | `email.*` | `.eml` RFC 5322 headers | `email.X-TITUS-Classification` |
 | `mip:label:*` | Microsoft Purview / MIP sensitivity labels, normalized (see below) | `mip:label:id`, `mip:label:name` |
 | `bj:label:*` | Boldon James / Fortra Classifier SISL labels, one key per label element `uid` | `bj:label:id_classification_internal` |
@@ -362,6 +387,9 @@ MIP stores its label differently depending on the Office version and the file ty
 | `mip:label:method` | `Standard` (auto/default) or `Privileged` (manually selected) |
 | `mip:label:siteId` | Microsoft Entra tenant GUID, without braces |
 | `mip:label:contentBits` | Marking bitmask (header/footer/watermark/encrypt), when present |
+| `mip:labels` | Every active label of the file, as a JSON array of the fields above (`id`, `siteId`, `method`, ...) |
+
+The `mip:label:*` keys describe the file's first active label. A hook with `mip_tenant_id` sees the label whose `siteId` is that tenant instead (case ignored); a file with no label from that tenant has no `mip:label:*` key for this hook, so it counts as unlabeled. Set it when documents can carry labels from several tenants, so that another tenant's label never satisfies your rules.
 
 A typical gate: only documents carrying one of the approved labels may be uploaded:
 
@@ -377,25 +405,136 @@ A typical gate: only documents carrying one of the approved labels may be upload
 
 The label GUID is the `id` of the label in your Microsoft Purview compliance portal; you can also read it from a labeled document (`unzip -p doc.docx docMetadata/LabelInfo.xml`) or from the crawler's extracted metadata (`mip:label:id`). Removed (`removed="1"`) and disabled labels are ignored.
 
+### Files the browser cannot read
+
+Office files encrypted by their sensitivity label, legacy `.doc`, `.xls` and `.ppt` files, and Outlook `.msg` messages are stored in an OLE container the browser cannot open. Such a file carries only the `file.*` keys, with `file.readable` set to `"false"`. A hook that applies to it (no `applies_to`, or a matching one) and whose rules read only `file.*` properties evaluates them as usual, since they are known without opening the file. Any other hook decides from `on_unreadable` alone, before its rules run:
+
+- `deny` (default): the file is refused with a message saying the file policy cannot check it.
+- `allow`: this hook lets the file through; the other hooks still apply.
+
 <Note>
-Files whose metadata cannot be read in the browser (label-encrypted Office files where the label encrypts the container, Outlook `.msg`, `.pfile`) yield an empty metadata bag, so a fail-closed `deny` rule blocks them. That is the safe default: a document that cannot prove conformance does not go through.
+The refusal does not depend on the rules. A policy made only of `not_in` rules or of `on_fail: "allow"` rules, which never blocks a file without metadata, still refuses an unreadable file as soon as one rule reads a property other than `file.*`, unless it sets `on_unreadable: "allow"`. Use `applies_to` to keep a policy away from the formats it does not target, but an `applies_to` that names only OOXML types still targets legacy and encrypted Office files, since they match it (see [Target fields](#target-fields)): to let them through, set `on_unreadable: "allow"` or read only `file.*` properties.
 </Note>
 
+Other files whose metadata the browser does not parse (a PDF that needs a password to open, a `.pfile`) have `file.readable` set to `"true"` and only the `file.*` keys: a fail-closed rule blocks them, a `not_in` rule lets them through.
+
+### Where the gate runs
+
+The gate checks these uploads:
+
+- the chat, in the agent Playground and in Secure Chat, and the Secure Chat home;
+- Knowledge base uploads;
+- file imports in the Builder;
+- CSV imports of evaluation cases;
+- Collection creation from a CSV file.
+
+The chat surfaces apply the platform, org and agent hooks. The other surfaces, which have no agent, apply the platform and org hooks. The embedded chat applies the agent's hooks only.
+
+The platform hooks are loaded from AI Governance once per page, as soon as an upload surface opens, and the org hooks come with the session the page loads: a hook added or changed at either level applies in a browser from its next page load. If AI Governance fails (a server or network error, no answer within 10 seconds, a malformed answer), the browser applies the platform hooks it last loaded, if that was less than 15 minutes ago. Otherwise, or if AI Governance refuses the request, every file is refused with a message saying file checks are unavailable. Either way, the next upload tries again. A `404` from AI Governance means no platform policy applies. When no hook is configured on the surface, files are still typed from their bytes, but their metadata is not read.
+
 <Warning>
-The client gate is a **fast-fail UX convenience, not an authoritative barrier**: it runs in the user's browser. Always pair a classification policy with a **server-side** `before_file_ingest` hook (`target: http` or `workspace`) that re-checks the file, so the rule is enforced even if the browser is bypassed.
+The client gate is a **fast-fail UX convenience, not an authoritative barrier**: it runs in the user's browser, and an upload made through the API, the SDK or an API key does not go through it. Always pair a classification policy with a **server-side** `before_file_ingest` hook (`target: http` or `workspace`) that re-checks the file, so the rule is enforced even if the browser is bypassed.
 </Warning>
 
 ## Org & platform hooks
 
-Hooks defined at the **org** or **platform** level apply to every agent in scope. Set `immutable: true` to make a policy mandatory: it always applies and cannot be disabled or overridden by an agent. In the agent UI these appear as **read-only / locked**, with `locked_by` indicating `org` or `platform`. Only org/platform configs may set `immutable`; an agent-level hook that tries to is rejected.
+Hooks defined at the **org** or **platform** level apply to every agent in scope; their `client` hooks also apply to the uploads made outside an agent (see [Where the gate runs](#where-the-gate-runs)). Each level is stored and written in its own place:
+
+| Hooks | Stored in | Written by |
+|-------|-----------|------------|
+| Platform, `client` target | AI Governance | Platform admins, through the [Governance API](#governance-api) |
+| Platform, `http` / `workspace` target | Each product workspace's configuration (`config.hooks`) | Platform admins |
+| Org, `client` target | The org settings (`settings.hooks`) | Org Owners and Admins, through the [Governance API](#governance-api) |
+| Org, `http` / `workspace` target | The org settings (`settings.hooks`) | The org Owner |
+| Agent | The agent | The agent's editors, on its **Capabilities** page |
+
+For the same `id`, the agent's hook wins over the org's, which wins over the platform's; within one level, the first hook with that `id` wins. Set `immutable: true` on an org or platform hook to make it mandatory: its `id` is locked for the levels below, and the hook always applies, even with `enabled: false`, on every surface except the embedded chat, which applies the agent's hooks only (see [Where the gate runs](#where-the-gate-runs)). A platform lock wins over an org lock. Only org/platform configs may set `immutable`; an agent-level hook that tries to is rejected, and so is an agent hook that reuses a locked `id` (`HOOK_LOCKED`). The locks of platform `client` hooks are checked only when AI Governance can be read at save time: otherwise the agent is saved, and the browser still applies the locked platform hook instead of the agent's. Without `immutable`, a hook is a default: an org or agent hook with the same `id` replaces or disables a platform one, and an agent hook an org one. Mark `immutable` every org or platform policy that must be enforced.
+
+### Governance API
+
+Org and platform `client` hooks are written through the API of AI Governance. Each endpoint is a webhook of the `ai-governance-v2` workspace, called with a user token (`Authorization: Bearer <token>`); the org endpoint also accepts an org API key (`x-prismeai-api-key` header):
+
+```
+https://api.<domain>/v2/workspaces/slug:ai-governance-v2/webhooks/<endpoint>
+```
+
+| Endpoint | Methods | Who can call it | Hooks |
+|----------|---------|-----------------|-------|
+| `v1/admin/hooks` | `GET`, `PUT` | Platform admins (`platformRole` `superadmin` or `root`) | The platform hooks, disabled ones included |
+| `v1/orgs/{orgSlug}/hooks` | `GET`, `PUT` | An org role with `ai-governance-v2:hooks:read` (`GET`) or `ai-governance-v2:hooks:write` (`PUT`), which Owner and Admin have. `{orgSlug}` must be the org of the caller's session. | The org's `client` hooks |
+| `v1/hooks/client` | `GET` | Any signed-in user, and the anonymous sessions of an org that allows anonymous access | The platform hooks the browser applies |
+
+`GET` answers `{ "hooks": [...] }`. `PUT` takes the same body and replaces the whole list of its level; send `"hooks": []` to remove every hook. Each hook must have a `client` target and is validated with the same rules as an agent hook, except that `immutable` is allowed and the `id` takes 1 to 64 letters, digits, `_` or `-`. On the org endpoint, `GET` returns and `PUT` replaces the `client` hooks only: the org's `http` / `workspace` hooks are kept as they are, and a hook that reuses one of their `id`s is refused, as is a hook that reuses the `id` of an `immutable` platform hook.
+
+For example, to admit PDF and Office documents into the `acme-corp` org only when they carry one of its tenant's approved labels, `PUT` this body to `v1/orgs/acme-corp/hooks`:
+
+```json
+{
+  "hooks": [
+    {
+      "id": "classification-gate",
+      "display_name": "Classification allow-list",
+      "immutable": true,
+      "events": ["before_upload"],
+      "target": {
+        "type": "client",
+        "applies_to": [
+          "application/pdf",
+          "application/vnd.openxmlformats-officedocument.*",
+          "application/msword",
+          "application/vnd.ms-excel",
+          "application/vnd.ms-powerpoint",
+          "application/vnd.ms-outlook"
+        ],
+        "mip_tenant_id": "00000000-0000-0000-0000-000000000000",
+        "on_unreadable": "deny",
+        "policy": [
+          {
+            "property": "mip:label:id",
+            "operator": "in",
+            "allowed": ["11111111-1111-1111-1111-111111111111"],
+            "on_fail": "deny",
+            "message": "Classification level not allowed."
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+Most errors carry a `code`:
+
+| Status | `code` | Cause |
+|--------|--------|-------|
+| `400` | `VALIDATION_ERROR` | `hooks` is missing, or a hook breaks a validation rule (`hook_id` names it, except when the list has more than 10 hooks or an `id` is missing, malformed or duplicated) |
+| `400` | - | `hooks` is not a list: the runtime refuses the call before the endpoint runs, with `"error": "InvalidArgumentsError"` and no `code` |
+| `400` | `TARGET_NOT_SUPPORTED` | A hook does not have a `client` target |
+| `400` | `HOOK_ID_CONFLICT` | Org endpoint: the `id` of one of the org's `http` / `workspace` hooks |
+| `400` | `HOOK_LOCKED` | Org endpoint: the `id` of an `immutable` platform hook |
+| `401` | `UNAUTHORIZED` | No authentication |
+| `403` | `FORBIDDEN` | Missing role or permission, or `{orgSlug}` is not the org of the session |
+| `403` | `ANONYMOUS_NOT_ALLOWED` | `v1/hooks/client`: an anonymous session outside an org that allows anonymous access |
+| `405` | `METHOD_NOT_ALLOWED` | Platform and org endpoints: a method other than `GET` or `PUT` |
+| `502` | `ORG_READ_FAILED`, `ORG_UPDATE_FAILED` | Org endpoint: the org could not be read (nothing is saved) or saved |
+| `502` | `PLATFORM_HOOKS_SAVE_FAILED` | Platform endpoint: the hooks could not be stored |
+| `503` | `HOOK_VALIDATION_UNAVAILABLE` | Validation failed to run; nothing is saved |
+
+Keep in mind:
+
+- Both levels accept `client` targets only. The org's `http` / `workspace` hooks are written by the org Owner in the org settings (`PATCH /v2/orgs/{orgSlug}`). That call replaces the whole `settings` object: start from a fresh read so the `client` hooks are kept. The org endpoint rewrites the whole `settings` object too, with no concurrency check: a settings change saved by someone else between its read and its write is lost.
+- Every write emits a `hooks.updated` event in the AI Governance workspace, with `scope` (`platform` or `org`), `org_slug` (org writes only), `updated_by` and `hook_ids`, never the rules. AI Governance saves the org settings with its own platform admin token, so the org audit log attributes an org write to that token's user, not to the caller; the caller is recorded only in the event's `updated_by`.
+- `v1/hooks/client` returns the platform `client` hooks that are enabled or `immutable`, listen to `before_upload` and have a policy, reduced to the fields the gate reads. Org hooks reach the browser with the user's session. Upload policies are therefore not secret: any signed-in user, and any anonymous session of an org that allows anonymous access, can read the platform ones, and any org member the org ones.
 
 ## Limits
 
-- Up to **10** hooks per agent.
-- Unique `id` per hook; each hook must declare at least one event.
+- Up to **10** hooks per agent, and per list written through the Governance API.
+- Unique `id` per hook, of 1 to 64 letters, digits, `_` or `-` at the org and platform levels; each hook must declare at least one event.
+- `display_name`: at most 256 characters.
+- `client` targets: 1 to 32 rules; per rule, a `property` of at most 128 characters, a `message` of at most 1024, and an `allowed` list of at most 256 values and 65536 characters once serialized as JSON.
 - Default rate limit: **1000** invocations/minute per hook.
 - `http` targets must use **`https://`** and may not point at internal/private addresses.
 
 ## Configuring hooks
 
-Hooks are managed from the agent's **Capabilities** page (see [Capabilities](./capabilities)). Add a hook, pick its event(s), choose the target (HTTP / workspace / client) and mode, then set the behavior controls. For HTTP targets, point it at a [Builder automation](/products/ai-builder/automations) exposed as a webhook and implement the [request](#what-your-hook-receives) / [response](#what-your-hook-must-answer) contract above.
+Hooks are managed from the agent's **Capabilities** page (see [Capabilities](./capabilities)). Add a hook, pick its event(s), choose the target (HTTP / workspace / client) and mode, then set the behavior controls. For HTTP targets, point it at a [Builder automation](/products/ai-builder/automations) exposed as a webhook and implement the [request](#what-your-hook-receives) / [response](#what-your-hook-must-answer) contract above. Org and platform `client` hooks have no editing screen: write them through the [Governance API](#governance-api).

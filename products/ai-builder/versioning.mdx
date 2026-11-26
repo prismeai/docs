@@ -67,6 +67,8 @@ repositories:
 
 This is useful when a single Git repository hosts multiple workspaces or includes non-workspace files alongside workspace content.
 
+`dirpath` is a path inside the repository: a leading `/` is ignored, and a path that leaves the repository (`..`) is refused when the repository is saved, and with `Invalid repository dirpath` on push and pull.
+
 ### Platform-wide Repositories
 
 Administrators can configure shared repositories available to all workspaces through environment variables, without requiring each workspace to configure its own credentials. Each workspace's files are stored in a sub-directory named after its slug.
@@ -123,7 +125,7 @@ A native repository named "Prismeai" is always available for saving versions to 
 
 ### What's Versioned
 
-Versioning saves the workspace's static configuration, including security roles, automations, page source files, imports, and apps, but not dynamic data like events, collections, or uploaded files.
+Versioning saves the workspace's static configuration, including security roles, automations, page source files, imports, apps, and [workspace assets](/products/ai-builder/assets), but not dynamic data like events, collections, or uploaded files.
 
 <CardGroup cols={2}>
   <Card title="Included in Versioning" icon="check-circle">
@@ -131,6 +133,7 @@ Versioning saves the workspace's static configuration, including security roles,
     <ul>
       <li>Page source files and configuration</li>
       <li>React components and frontend assets stored in the page source tree</li>
+      <li>Workspace assets: the published app, its prerendered pages, and the files added in <strong>Files</strong> &gt; <strong>Assets</strong>, with their access, bindings, and labels. A pull never replaces the bindings an environment already has.</li>
       <li>Automations and workflows</li>
       <li>Security roles and permissions</li>
       <li>App configurations</li>
@@ -144,7 +147,7 @@ Versioning saves the workspace's static configuration, including security roles,
       <li>Events and their history</li>
       <li>Collection data</li>
       <li>Crawled documents</li>
-      <li>Uploaded files</li>
+      <li>Uploaded files (<strong>Files</strong> &gt; <strong>Uploads</strong>)</li>
       <li>User-specific settings</li>
       <li>Runtime state</li>
     </ul>
@@ -240,6 +243,10 @@ repositories:
 
 This is useful for preserving local customizations while still getting updates from the shared repository.
 
+`exclude` does not apply to [workspace assets](/products/ai-builder/assets): a pull always replaces them with the repository content, and deletes the assets absent from the repository, unless the pulled commit was pushed before workspace assets existed. See [Versioning, export, and import](/products/ai-builder/assets#versioning-export-and-import).
+
+Excluding `index` keeps the workspace's own name, configuration and other settings, but the repository's [event schemas](/products/ai-builder/advanced-topics#event-mapping-for-analytics) (`events`) are still merged in: they are added, and replace local schemas of the same event type. Event types declared only locally are kept, and an `events.mapping` declared in the repository replaces the local one.
+
 ## Import Results
 
 After each archive import or repository pull, a `workspaces.imported` event is emitted with details:
@@ -323,7 +330,7 @@ A bulk import can be triggered in three ways:
 }
 ```
 
-By default, workspaces already up to date with the repository are skipped. `forceReimport: true` disable this by forcing all target workspaces reimport.
+By default, workspaces whose content has not changed since their last import are skipped. `forceReimport: true` disables this and reimports all target workspaces.
 
 2. Trigger the same API from the **Platform** workspace versioning UI
 
@@ -342,8 +349,14 @@ When a bulk import is triggered:
 2. **Workspace discovery**: all top-level directories in the repository are listed. Each directory represents a workspace identified by its slug.
 3. **Filtering by group**: if a `group` parameter is provided, only workspaces whose `.import.yml` includes that group are imported (see [Workspace Groups](#workspace-groups) below).
 4. **Topological ordering**: workspaces are sorted by their dependencies (declared via `dependsOn` in `.import.yml`) so that a workspace is always imported after its dependencies.
-5. **Skip optimization**: for each workspace, the platform checks whether it is already up to date by comparing the `version.name` from the repository's `.import.yml` with the workspace's `lastPull.version` in the database. If they match, the workspace is skipped. Can be disabled with `forceReimport: true`
+5. **Skip optimization**: for each workspace, the platform computes a fingerprint of the files it imports from the workspace folder (automations, pages, imports, root files such as `index.yml`, plus `.import.yml` without its `version` block) and compares it with the one recorded at the workspace's last import (`lastPull.contentHash`). If they match, the workspace is skipped. Any change to these files triggers a reimport, whether or not `version.name` was bumped. Disable this with `forceReimport: true`.
 6. **Import**: each workspace is imported sequentially using the standard pull mechanism with `discardLocalChanges: true` (local changes are always overwritten during bulk imports).
+
+<Note>
+- Bumping `version.name` alone no longer reimports a workspace. To reimport an unchanged workspace, use `forceReimport: true`, which reimports every workspace of the selected groups.
+- A workspace whose import returned errors gets no fingerprint, so every bulk import retries it until the errors are fixed.
+- The first bulk import after upgrading to this behavior reimports every workspace once, since no fingerprint has been recorded yet.
+</Note>
 
 ### Monitoring Progress
 
@@ -465,7 +478,7 @@ checksums:
 ```
 
 Key fields:
-- **version.name**: the version label set at push time, used to detect whether a workspace is already up to date
+- **version.name**: the version label set at push time, shown as the imported version (`lastPull.version`). It does not decide whether a workspace is reimported: the bulk import compares the workspace content instead (see [How it works](#how-it-works))
 - **groups**: list of group names this workspace belongs to, used for filtering during bulk imports and bulk pushes
 - **dependsOn**: list of dependencies (referenced as `app/{appSlug}`), used to determine import order
 - **app**: if the workspace publishes an app, its slug and name

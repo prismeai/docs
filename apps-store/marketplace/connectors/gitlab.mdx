@@ -12,11 +12,12 @@ description: 'Let Agent Creator agents manage GitLab projects, issues, merge req
   style={{ float: "left", marginRight: "1.25rem", marginBottom: "0.5rem" }}
 />
 
-The GitLab connector exposes the [GitLab](https://gitlab.com) DevOps platform (REST v4 API) to **Agent Creator** agents (through MCP) and to Builder automations (through the `GitLab.op:` App instructions), covering projects, issues, merge requests, pipelines, jobs, environments, branches, commits, tags, releases, labels, milestones, wikis, CI/CD variables, deploy keys, webhooks, groups and users. The 90+ GitLab operations are grouped into **16 entity tools**, each driven by an `action` argument. The MCP server runs in the **tenant app-instance context**: it resolves the installing workspace's own credentials and authorizes the calling agent against that workspace's allowlist. Authentication is per-user and supports several modes:
+The GitLab connector exposes the [GitLab](https://gitlab.com) DevOps platform (REST v4 API) to **Agent Creator** agents (through MCP) and to Builder automations (through the `GitLab.op:` App instructions), covering projects, issues, merge requests, pipelines, jobs, environments, branches, commits, tags, releases, labels, milestones, wikis, CI/CD variables, deploy keys, webhooks, groups, users and file uploads. The 90+ GitLab operations are grouped into **17 entity tools**, each driven by an `action` argument. The MCP server runs in the **tenant app-instance context**: it resolves the installing workspace's own credentials and authorizes the calling agent against that workspace's allowlist. Authentication is per-user and supports several modes:
 
 - **Per-user OAuth2, central client** (`oauthCentral`, recommended): one GitLab OAuth application is registered once by the platform maintainer; every end user signs in with their own GitLab account. Nothing to register per workspace: each one just installs the app and clicks *Connect*.
 - **Per-user OAuth2, tenant client** (`oauth`): paste your own GitLab OAuth client ID/secret in the connector config app. Each user signs in with their own account against your client (authorization-code flow).
 - **Direct access token** (`accessToken`): a caller-managed GitLab token (e.g. a Personal Access Token with the `api` scope), used as-is with no exchange.
+- **Self-hosted GitLab** (`oauthSelfHosted`, `accessTokenSelfHosted`): the same per-user OAuth2 or direct access token, against your own GitLab instance. You enter the instance URL once; every operation, sign-in and sign-out then goes to that instance instead of gitlab.com.
 
 <CardGroup cols={3}>
   <Card title="Project Management" icon="diagram-project">
@@ -26,7 +27,7 @@ The GitLab connector exposes the [GitLab](https://gitlab.com) DevOps platform (R
     Pipelines, jobs, environments, CI variables, deploy keys and webhooks
   </Card>
   <Card title="Per-user auth" icon="key">
-    Per-user OAuth (central or tenant client) resolved server-side, or a direct access token
+    Per-user OAuth (central or tenant client) resolved server-side, or a direct access token, on gitlab.com or a self-hosted instance
   </Card>
 </CardGroup>
 
@@ -49,9 +50,9 @@ This connector is used by three different roles. Jump to the section that matche
 ## Prerequisites
 
 - A **GitLab** account (gitlab.com or a self-hosted instance).
-- For the **OAuth modes**: a GitLab OAuth application created at **User Settings > Applications** (`https://gitlab.com/-/user_settings/applications`) with the `api` scope (or `read_api` for read-only agents); copy its Application ID and Secret. The platform maintainer registers one app for the central mode; a workspace can also register its own for the tenant mode.
-- For the **access-token mode**: a Personal Access Token created at **User Settings > Access Tokens** (`https://gitlab.com/-/user_settings/personal_access_tokens`) with the `api` scope.
-- Base URL: `https://gitlab.com/api/v4`.
+- For the **OAuth modes**: a GitLab OAuth application created at **User Settings > Applications** (`https://gitlab.com/-/user_settings/applications`, or `<instance-url>/-/user_settings/applications` on a self-hosted instance) with the `api` scope (or `read_api` for read-only agents); copy its Application ID and Secret. The platform maintainer registers one app for the central mode; a workspace can also register its own for the tenant mode.
+- For the **access-token modes**: a Personal Access Token created at **User Settings > Access Tokens** (`https://gitlab.com/-/user_settings/personal_access_tokens`, or the same page on your instance) with the `api` scope.
+- Base URL: `https://gitlab.com/api/v4`, or `<instance-url>/api/v4` in the self-hosted modes. A self-hosted instance must be reachable from the platform over HTTPS; an instance served from a subdirectory (`https://intranet.example.com/gitlab`) is supported.
 
 <Accordion title="Platform admin (Governance): one-time platform setup" icon="shield-halved">
   **Goal:** two one-time tasks: (1) configure the shared **central OAuth client** so every workspace lets its users sign in with their own GitLab account, and (2) optionally expose GitLab as a reusable **capability** in AI Governance so agent builders can pick it without pasting endpoint URLs. Throughout, `<api-url>` is your environment's API URL (`https://api.studio.prisme.ai/v2` on production).
@@ -63,16 +64,19 @@ This connector is used by three different roles. Jump to the section that matche
       Open `https://gitlab.com/-/user_settings/applications` and click **Add new application**. Set the single authorized redirect URI (callback URL) to the **core workspace** callback:
 
       ```text
-      <api-url>/workspaces/slug:gitlab/webhooks/oauthCallback
+      <api-url>/workspaces/slug%3Agitlab/webhooks/oauthCallback
       ```
 
-      (e.g. `https://api.studio.prisme.ai/v2/workspaces/slug:gitlab/webhooks/oauthCallback` on production). Add the `api` scope (or `read_api` for read-only). Save and copy the **Application ID** and **Secret** (the secret is shown only once).
+      (e.g. `https://api.studio.prisme.ai/v2/workspaces/slug%3Agitlab/webhooks/oauthCallback` on production). Keep the `%3A` as is: GitLab compares the registered URI with the one it receives character for character, and a literal `:` makes every sign-in fail with a redirect URI mismatch. The maintainer view of the configuration app shows the exact URI to copy. Add the `api` scope (or `read_api` for read-only). Save and copy the **Application ID** and **Secret** (the secret is shown only once).
     </Step>
     <Step title="Enter the credentials through the configuration app">
       Open the central `gitlab` workspace and launch its **Configuration app** at `<studio>/apps/gitlab` (e.g. `https://studio.prisme.ai/apps/gitlab`). Loaded from the core workspace, the app shows the **maintainer view** (org owner / editor / admin only); paste the **Application ID** and **Secret** there and Save; the app stores them in the core workspace's secrets for you. Do not edit Studio's raw Secrets by hand. These credentials stay in the `gitlab` workspace and are never exposed to tenants or end users; token exchange is proxied through the core `centralTokenExchange` webhook so the client secret never leaves the core workspace.
     </Step>
     <Step title="Tell workspaces to use the central client">
       Each consuming workspace selects auth mode **`oauthCentral`** in the connector configuration app (no client id/secret to enter on their side). Their users then just click **Connect**.
+    </Step>
+    <Step title="(Optional) Add a central client for a self-hosted instance">
+      The gitlab.com client cannot sign users in to another instance. To spare the workspaces that use a self-hosted instance from declaring their own OAuth application, declare one on that instance with the same core redirect URI (`<api-url>/workspaces/slug%3Agitlab/webhooks/oauthCallback`). Then, in the maintainer view, set **Host** to **Your own instance…**, enter the instance URL, the **Application ID** and **Secret**, and click **Save this instance**. Workspaces in `oauthSelfHosted` mode on that instance can then leave the Application ID and Secret empty. Repeat for each instance.
     </Step>
     <Step title="(Optional) Publish to the Capabilities catalog">
       From that same maintainer view, the **Add to catalog** button publishes GitLab to the org-wide **Capabilities catalog** in one click (org owner / admin only; it stays disabled until the central client is saved). Once published, every agent builder in the org can enable GitLab from the catalog without pasting an endpoint; see *Option A* in the *Agent builder* tab.
@@ -105,7 +109,7 @@ This connector is used by three different roles. Jump to the section that matche
   </Steps>
 
   <Warning>
-    Declaring the capability makes the connector **available**; it does not by itself authorize a specific agent. This connector follows the **tenant-context model**: which agents may actually call it is gated per-workspace by the **authorized-agents allowlist** in the configuration app (see the *Workspace builder* tab). There is also **no OAuth auth-config JSON** to attach in Governance: connect / status / disconnect are handled by the connector's own webhooks, wired automatically.
+    Declaring the capability makes the connector **available**; it does not by itself authorize a specific agent. This connector follows the **tenant-context model**: which agents may actually call it is gated per-workspace by the **authorized-agents allowlist** in the configuration app (see the *Workspace builder* tab). Agents show a **Connect** button only if the catalog entry carries the connector's connect / status / disconnect webhooks in its `auth` block. The configuration app's **Add to catalog** button writes it for you. If you create the entry by hand, paste that block into **Auth Configuration**: the platform adds it later on its own only for a workspace endpoint (ending in `.mcp`), never for the connector's global `/webhooks/mcp` endpoint.
   </Warning>
 </Accordion>
 
@@ -206,13 +210,13 @@ This connector is used by three different roles. Jump to the section that matche
 
     | Tool | Description |
     |------|-------------|
-    | `issues` | Issues and their notes. Actions: `list` (one project), `listAll` (across all accessible projects; use for "my issues" with `scope:assigned_to_me`/`created_by_me`), `listGroup`, `get`, `create`, `update`, `close`, `reopen`, `delete`, `listNotes`, `getNote`, `createNote`, `updateNote`, `deleteNote`. |
+    | `issues` | Issues and their notes. Actions: `list` (one project), `listAll` (across all accessible projects; use for "my issues" with `scope:assigned_to_me`/`created_by_me`), `listGroup`, `get`, `create`, `update`, `close`, `reopen`, `delete`, `listNotes`, `getNote`, `createNote`, `updateNote`, `deleteNote`; threads: `listDiscussions`, `getDiscussion`, `replyDiscussion`. |
 
     ### Merge Requests
 
     | Tool | Description |
     |------|-------------|
-    | `mergeRequests` | Merge requests and their notes. Actions: `list`, `listAll` (use for "my MRs" / reviews via `scope` + `reviewer_username`), `listGroup`, `get`, `create`, `update`, `delete`, `approve`, `unapprove`, `merge`, `listNotes`, `getNote`, `createNote`, `updateNote`, `deleteNote`. |
+    | `mergeRequests` | Merge requests and their notes. Actions: `list`, `listAll` (use for "my MRs" / reviews via `scope` + `reviewer_username`), `listGroup`, `get`, `create`, `update`, `delete`, `approve`, `unapprove`, `merge`, `listNotes`, `getNote`, `createNote`, `updateNote`, `deleteNote`; threads: `listDiscussions`, `getDiscussion`, `replyDiscussion`, `resolveDiscussion`. |
 
     ### Repository
 
@@ -239,6 +243,7 @@ This connector is used by three different roles. Jump to the section that matche
     | `labels` | Project labels. Actions: `list`, `create`, `update`, `delete`. |
     | `milestones` | Project milestones. Actions: `list`, `get`, `create`, `update`. |
     | `wikiPages` | Project wiki pages. Actions: `list`, `get`, `create`. |
+    | `uploads` | Attach files to a project. Action: `create` uploads the files attached to the current chat message (taken automatically from the message attachments) and returns one Markdown reference per file, to embed in an issue `description` (`issues` `create`) or a note body (`issues` `createNote`). Pass the project `id` as a raw path such as `group/sub/repo`, not URL-encoded. |
 
     ### Organization
 
@@ -377,6 +382,25 @@ This connector is used by three different roles. Jump to the section that matche
     ```
 
     Accepts `merge_commit_message`, `squash_commit_message`, `merge_when_pipeline_succeeds`, `sha` (to fail if HEAD changed).
+
+    ### mergeRequests (reply in a review thread)
+
+    `createNote` always starts a new comment. To answer a reviewer inside their thread, first call `listDiscussions` on the merge request: each thread comes with its `id`, its notes and whether it is resolved. Then pass that `id` as `discussion_id`.
+
+    ```json
+    {
+      "name": "mergeRequests",
+      "arguments": {
+        "action": "replyDiscussion",
+        "id": "123456",
+        "iid": "1",
+        "discussion_id": "6a9c1750b37d513a43987b574953fceb50b03ce7",
+        "body": "Fixed in the last commit."
+      }
+    }
+    ```
+
+    Once the point is handled, `resolveDiscussion` with the same `discussion_id` resolves the thread. Pass `resolved: false` to reopen it. The `issues` tool offers the same `listDiscussions`, `getDiscussion` and `replyDiscussion` actions on issue threads. Issue threads can't be resolved, so `issues` has no `resolveDiscussion`.
   </Tab>
 
   <Tab title="Workspace builder (DSUL)">
@@ -401,8 +425,12 @@ This connector is used by three different roles. Jump to the section that matche
     | Auth mode | What you provide | Best for |
     |-----------|------------------|----------|
     | `oauthCentral` | Nothing; just click **Connect** | Workspaces on a platform where the maintainer set up the central GitLab client |
-    | `oauth` | Your own GitLab **Application ID + Secret** (redirect URI shown in the config app: `<api-url>/workspaces/slug:<your-workspace>/webhooks/<app-instance>.oauthCallback`) | You manage your own GitLab OAuth app |
+    | `oauth` | Your own GitLab **Application ID + Secret** (redirect URI shown in the config app: `<api-url>/workspaces/slug%3A<your-workspace>/webhooks/<app-instance>.oauthCallback`, `%3A` included) | You manage your own GitLab OAuth app |
     | `accessToken` | A pre-minted GitLab **access token** / Personal Access Token with the `api` scope | Short-lived or caller-managed tokens, service-account / non-interactive automations |
+    | `oauthSelfHosted` | The **GitLab instance URL**, plus the **Application ID + Secret** of an OAuth app declared on that instance with the redirect URI shown in the config app. Leave both empty if the platform maintainer declared a central client for this instance. | Per-user sign-in on a self-hosted GitLab |
+    | `accessTokenSelfHosted` | The **GitLab instance URL** and a Personal Access Token issued by that instance, with the `api` scope | Testing a self-hosted instance; every caller acts as the token's owner |
+
+    The instance URL is normalized when you save: `https://` is added when missing and a trailing `/` is dropped. Anything other than an `https` URL is refused. Switching back to a gitlab.com mode discards the instance URL, so a gitlab.com credential is never sent to another host.
 
     <Note>
       Credentials are stored in the workspace's Secrets (`gitlabAuth`) and resolved server-side. The agent allowlist (**Authorized agents**, secret `gitlabAuthorizedAgents`) gates which Agent Creator agents may call the MCP endpoint; see the *Agent builder* tab. Builder automations calling `GitLab.op:` instructions resolve the same workspace credentials.
@@ -410,7 +438,7 @@ This connector is used by three different roles. Jump to the section that matche
 
     ## Available Instructions
 
-    Every instruction resolves credentials from the workspace configuration. The MCP server exposes the same operations behind the 16 entity tools (see the *Agent builder* tab).
+    Every instruction resolves credentials from the workspace configuration. The MCP server exposes the same operations behind the 17 entity tools (see the *Agent builder* tab). The discussion thread actions (`listDiscussions`, `getDiscussion`, `replyDiscussion`, `resolveDiscussion`) are available through MCP only, with no matching `GitLab.op:` instruction.
 
     ### Projects
 
@@ -527,6 +555,12 @@ This connector is used by three different roles. Jump to the section that matche
     | `listWikiPages` | List wiki pages of `id` (+ `with_content`) | `[ { slug, title, format } ]` |
     | `createWikiPage` | Create a wiki page in `id` with `title` + `content` (+ `format`) | `{ slug, title, content }` |
     | `getWikiPage` | Get wiki page by `slug` of `id` (+ `render_html`, `version`) | `{ slug, title, content }` |
+
+    ### Uploads
+
+    | Instruction | Description | Returns |
+    |-------------|-------------|---------|
+    | `uploadFile` | Upload one or more files to project `id` (each file given by its `url`, `filename` and `mediaType`) | One `{ markdown, url }` per file, to embed in an issue description or note |
 
     ### Webhooks & CI/CD Variables
 
@@ -669,6 +703,8 @@ Replace the default `api` scope with the read-only preset when agents must not m
 **"GitLab is not connected for this user"**: No per-user OAuth token is stored for the caller. Open the configuration app (OAuth mode) and click **Connect**, or use the agent's connect flow.
 
 **"GitLab token refresh failed … must reconnect"**: The stored refresh token was rejected by GitLab (revoked / expired). The connection is dropped automatically; the user must reconnect from the config app.
+
+**"GitLab connection was replaced while this token was being renewed. Retry — no reconnection needed."**: The user connected again while a request still held the previous token, and GitLab refused that previous token. The newer connection is kept, so nothing needs fixing: retry the request, it runs on the new connection. The same message shows when another request renewed the user's token at the same moment.
 
 **"GitLab is not authenticated / OAuth is not configured"**: Neither a tenant OAuth client nor the central platform client is available. Set the OAuth client ID/secret in the config app (tenant mode), or ask the platform maintainer to provision the central OAuth client from the core workspace's config app.
 

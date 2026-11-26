@@ -21,6 +21,10 @@ The Capabilities Catalog is where Governe defines, once and centrally, what ever
 | **Memory** | Conversation and long-term memory providers |
 | **Sub-Agent** | Other agents that can be invoked as tools |
 
+## Who can manage the catalog
+
+The **Capabilities** entry of Governe appears for organization Owners, platform administrators, and the roles that hold `capabilities:servers:write` (**Manage Capabilities** under **Capabilities** in the role editor). Only they can add, edit or delete capabilities. The `ai-governance-v2` permissions do not grant it, and neither does the built-in **Admin** role: see [Roles & Permissions](/products/ai-governance/identity-access#permission-format).
+
 ## Importing and exporting capabilities
 
 The Capabilities tab reads and writes capabilities as JSON. Select the ones you want with the multiselect and **Export** them to a file, or **Import** a file to add them to the organization. It is the same mechanism as on [Join Rules](/products/ai-governance/identity-access#importing-and-exporting-rules) and Agents Controls: a catalog assembled and tested in one organization or environment can be replayed in another rather than rebuilt by hand.
@@ -58,9 +62,13 @@ Organize capabilities into functional categories:
 | **Server Name** | Identifier used in tool calls |
 | **SSE/WebSocket URL** | Server endpoint URL |
 | **Auth Headers** | Authentication headers (JSON) |
-| **Scope** | Access scope (`org`, `user`) |
+| **Scope** | Comma-separated identity fields the platform adds to the arguments of every tool call: `user_id`, `context_id`, `agent_id`, `message_id`, `user_message`, `attachment_urls`, `attachments`. Connectors that authorize the calling agent need `context_id,agent_id,user_id` |
 
 5. Click **Create**
+
+<Note>
+The catalog does not query MCP servers on a private network (private IP ranges, single-label host names, or names such as `.local`, `.internal` or `.svc`): their tools are not listed and their Knowledge compatibility is not detected. You can still add them and [type the tool names](#limiting-the-tools-agents-can-use). On a self-hosted platform whose MCP servers live on such a network, set the `allow_internal_url_targets` secret of the **Capabilities** workspace to `true` in its [Settings → Secrets](/products/ai-builder/module-secrets). Servers hosted by the platform itself, built-in tools and App+MCP connectors, are not concerned.
+</Note>
 
 ### Example Configuration
 
@@ -70,14 +78,31 @@ Organize capabilities into functional categories:
   "server": "https://mcp.acme.com/sse",
   "headers": {
     "Authorization": "Bearer {{secrets.MCP_TOKEN}}"
-  },
-  "scope": "org"
+  }
 }
 ```
 
 The example above uses a **single, org-wide credential** baked into the headers: every end user reaches the MCP with the same token. Use this when access is shared.
 
 When each end user must log in personally, via OAuth (Notion, GitHub, Outlook…) or a per-user API key, switch to the **per-user authentication** pattern below.
+
+### Limiting the tools agents can use
+
+Below the configuration of an MCP server, **Allowed tools for the organization** lists the tools the server publishes as soon as its URL is entered, so you can choose them before saving the entry. A tool shows the display name the server gives it when it has one, with its technical name next to it. Built-in MCP servers don't have this list. Turn off the ones the organization's agents must not use; the buttons above the list hide or show at once every tool the server marks with that hint (see [Choosing which tools of an MCP server the agent can use](/products/agent-factory/capabilities#choosing-which-tools-of-an-mcp-server-the-agent-can-use)). **Expose new tools automatically** decides what happens to a tool the server adds later: on, it is allowed; off, it stays out until you allow it.
+
+<Frame caption="An organization admin adds an MCP server: its tools are listed before saving, and one click on Destructive keeps every tool that deletes or overwrites data out of the organization.">
+  <img src="/images/mcp-tool-selection/mcp-tools-governance.gif" alt="Adding a Helpdesk MCP server in the capability store: the allowed tools list with its badges, Destructive turned off, then the entry created" />
+</Frame>
+
+When the tools can't be listed (the server needs a login or is unreachable), choose **All tools except the ones listed** or **Only the tools listed** and type the tool names, exactly as the server names them.
+
+Agents that use this server can only expose the tools this list allows. Agent builders see the other ones marked **Blocked by the organization** in the server's [Tools selection](/products/agent-factory/capabilities#choosing-which-tools-of-an-mcp-server-the-agent-can-use): they can narrow the selection further, never widen it. A change reaches new sessions right away; a user who has already used an agent in their current session keeps the previous list until the agent is next edited or that session ends.
+
+In exported JSON, the list is the entry's `tool_filter`: `{"mode": "deny", "tools": [...]}` or `{"mode": "allow", "tools": [...]}`.
+
+<Note>
+This list shapes what the organization's agents are configured with, for the people using them from this organization. It covers agents that add the server from the capability store: an agent builder who declares the same server URL as a custom MCP server of their own is not held to it. Someone who opens a shared agent while working in another organization, and runs without a user (scheduled runs, for example), get the agent's own selection without this list. When a tool must never run for some users, have the MCP server enforce it as well, for example with [per-user authentication](#per-user-authentication).
+</Note>
 
 ## Per-user authentication
 
@@ -93,9 +118,9 @@ Add an `auth` block to the capability so the platform handles connect / disconne
 | Field | Description |
 |---|---|
 | `auth.type` | `oauth` or `json` |
-| `auth.status_url` | Endpoint hit per turn to check if the current user is connected. Must return `{ connected: boolean }`. |
+| `auth.status_url` | Endpoint hit per turn to check if the current user is connected. Must return `{ connected: boolean }`. Return `perUser: false` as well when the credential is shared by every user (see [Reporting an expired sign-in](#reporting-an-expired-sign-in-from-a-tool)). |
 | `auth.connect_url` | Where Chat sends the user to log in. OAuth → provider's authorize URL. JSON → a Prisme.ai page that captures the credential. |
-| `auth.disconnect_url` | Where the user is sent to revoke (deletes the per-user credential). |
+| `auth.disconnect_url` | Where the user is sent to revoke (deletes the per-user credential). Agent Factory also calls it from the server when a tool reports an expired sign-in. |
 
 The capability hosts these three endpoints itself (typically as a Builder workspace alongside the MCP server). The platform never stores the credential in agent-factory or in the agent, only inside the capability's own workspace.
 
@@ -223,6 +248,71 @@ output:
 ```
 
 Reference: full SharePoint MCP implementation in the `sharepoint-mcp` workspace template.
+
+The disconnect endpoint must also work when the platform calls it without a browser: Agent Factory sends a `GET` with the current user's identity when a tool reports an expired sign-in. It must delete only the current user's credential, succeed when there is nothing to delete, and answer with a `2xx` or `3xx` status. A redirect page meant for a popup is fine.
+
+### Reporting an expired sign-in from a tool
+
+When a tool call fails because the user's credential is no longer valid, and only a new sign-in can fix it, return an MCP error result with the `AUTH_EXPIRED` code in `structuredContent`:
+
+```json
+{
+  "isError": true,
+  "structuredContent": { "code": "AUTH_EXPIRED" },
+  "content": [
+    { "type": "text", "text": "The sign-in has expired." }
+  ]
+}
+```
+
+On this signal, Agent Factory takes the tool's answer over what `status_url` said before the call:
+
+1. It calls `auth.disconnect_url` for the current user, so that `status_url` answers `connected: false`.
+2. It pauses the turn and shows the user the capability's connect card with a **Connect** button. Several calls to the same capability in one turn show a single card.
+3. Once the user has reconnected, it runs the failed calls again, once, and the agent goes on with their results.
+
+The model never reads the text of an `AUTH_EXPIRED` result: it is told that the user must reconnect and that a card is shown. If a call answers `AUTH_EXPIRED` again after the reconnection, no new card is shown and the agent tells the user the connection could not be restored.
+
+Outside the chat (A2A, the REST API, scheduled runs, an agent called by another agent), nobody can see a card. Agent Factory then leaves the connection as it is, shows no card, and the agent tells the user to reconnect from a conversation in the chat.
+
+Follow these rules when you return the code:
+
+| Rule | Why |
+|---|---|
+| Return `AUTH_EXPIRED` only when nothing was executed at the provider. | The call is run again after the reconnection, so a partial write would be repeated. |
+| Do not return it for a temporary failure (rate limit, provider outage, a token refresh that can be retried) or for a permission refusal. | A new sign-in fixes neither, and the user would be asked to reconnect for nothing. Return a plain `isError` result with a message instead. |
+| Return `perUser: false` from `status_url` when the credential is shared by every user. | No card is shown and `disconnect_url` is never called: the agent tells the user that an administrator has to renew the connection. |
+
+The connect card is always the one of the capability that served the call: a `catalog_id` returned by the tool is ignored.
+
+Agent Factory reads two other forms the same way:
+
+- **Remote MCP servers**: an HTTP `401` response carrying a `WWW-Authenticate` header, the MCP authorization signal. A capability hosted on the platform itself does not use this form: its `401` means the platform refused the call, so Agent Factory does not read it as an expired sign-in. Return the structured code instead.
+- **Transition**: an `isError` result whose first text block starts with `AUTH_EXPIRED`. This form is accepted while connectors move to `structuredContent`; prefer the structured code in new capabilities.
+
+### Silent reconnection
+
+When a user's connection has expired but the identity provider session is still alive, Chat can renew it without showing the **Connect** card. This behavior is generic: Chat applies it to the `status_url` of any capability, and each connector opts in.
+
+**The `silentReconnect` field.** The `status_url` response may include `"silentReconnect": true` next to `connected: false`. Chat only acts on the exact value `true`; any other value, or no field, keeps the standard behavior.
+
+```json
+{ "connected": false, "silentReconnect": true }
+```
+
+**What Chat does.** When `connected` is `false` and `silentReconnect` is `true`, Chat appends `prompt=none` to the `connect_url` and runs the connection in a hidden frame. If the status then reports `connected: true`, the turn continues with no user interaction. Otherwise Chat displays the **Connect** card as usual.
+
+**What the connector must enforce.** The `connect_url` endpoint must accept `prompt=none` only when all of the following hold. Otherwise it must ignore the parameter and follow the regular interactive flow.
+
+- The request comes from Chat: `Sec-Fetch-Site` is `same-origin` or `same-site`, and `Referer` matches the origin of the console.
+- An account is already known for this usage (the user connected before).
+- The user has not disconnected on purpose since then.
+
+**Fallback to the card.** If the provider refuses the silent request (for example `login_required` or `interaction_required` with Microsoft Entra ID), the connector records the refusal for 5 minutes and returns `silentReconnect: false` from `status_url` during that time. Chat then shows the **Connect** card, so the user is never stuck on a silent attempt.
+
+<Warning>
+Silent reconnection never happens when Chat and the API are served from different sites. The hidden frame then cannot send the provider session cookies, and the `Sec-Fetch-Site` check fails with `cross-site`. In that setup, users always see the **Connect** card.
+</Warning>
 
 ## Where credentials live
 
