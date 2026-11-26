@@ -18,15 +18,15 @@ This feature is in **beta**, and **off by default**. Until it is configured, pro
 
 | | `delegated` | `application` |
 |---|---|---|
-| Rights used to obtain the key | The owner of the SharePoint connection the document comes from | An Entra application holding `Content.SuperUser` |
+| Rights used to obtain the key | The owner of the SharePoint connection the document comes from or, for a file attached in a conversation, the user's own | An Entra application holding `Content.SuperUser` |
 | What can be decrypted | Only the documents that person may open | Any protected document of the tenant |
-| Documents covered | Documents synchronized by the SharePoint connector | Every document the crawler parses: connector documents, uploaded files, files found by a website crawl |
+| Documents covered | Documents synchronized by the SharePoint connector, and files attached in a conversation with an agent whose SharePoint connector the user connected | Every document the crawler parses: connector documents, uploaded files, files found by a website crawl |
 | Microsoft permission | `user_impersonation` on Azure Rights Management, delegated, on the SharePoint connector's app | `Content.SuperUser` on Azure Rights Management, application, with admin consent |
 | Secret held by the crawler | None | A client secret |
 | Pods that reach Microsoft | Platform runtime | Crawler |
-| Name in the Rights Management usage log | The connection owner | The application |
+| Name in the Rights Management usage log | The connection owner or, for a file attached in a conversation, the user | The application |
 
-Choose `delegated` unless you must index protected files that do not come from the SharePoint connector (uploads, other connectors, websites): it needs no tenant-wide permission.
+Choose `delegated` unless you must index protected files that do not come from the SharePoint connector (uploads, other connectors, websites): it needs no tenant-wide permission. In `delegated` mode, files attached in a conversation are decrypted, but files uploaded directly into a knowledge base are not.
 
 ## Delegated mode
 
@@ -44,7 +44,7 @@ Choose `delegated` unless you must index protected files that do not come from t
     offline_access https://graph.microsoft.com/Sites.Read.All https://graph.microsoft.com/Files.Read.All https://graph.microsoft.com/User.Read https://aadrm.com/user_impersonation
     ```
 
-    Each owner of an existing connection reconnects once. Until then, their protected documents are refused with `MipOwnerNotConnected`.
+    Each owner of an existing connection reconnects once, and each user who connected an agent's SharePoint before the scope was added connects or reconnects it for that agent. Until then, their protected documents are refused with `MipOwnerNotConnected`.
   </Step>
 
   <Step title="Open the egress from the runtime">
@@ -173,11 +173,11 @@ A refused document shows its code in its error, in the knowledge base's document
 |---|---|
 | `MipNotConfigured` | Decryption is off or incomplete. Check the [startup log](#verify) |
 | `MipLabelNotAllowed` | The label is outside `MIP_ALLOWED_LABELS` or the knowledge base's decryptable labels, or the document is protected without a label. Allow the label if it belongs in the knowledge base |
-| `MipAccessDenied` | Microsoft refused the key. Application mode: check the admin consent of `Content.SuperUser`. Delegated mode: the connection owner may not open this document |
+| `MipAccessDenied` | Microsoft refused the key. Application mode: check the admin consent of `Content.SuperUser`. Delegated mode: the connection owner may not open this document or, for a file attached in a conversation, the user's own rights do not allow it |
 | `MipExtractionDenied` | The label lets the reader view but not extract the content. Only a change of the label's rights in Purview allows indexing it |
 | `MipForeignTenant` | The document was protected by another organization. Expected: it cannot be decrypted. If your own documents get it, check `MIP_RMS_SERVICE_ID` and `MIP_TENANT_ID` |
-| `MipOwnerNotConnected` | Delegated: the connection owner's sign-in no longer works, or lacks the Rights Management consent. The owner reconnects the SharePoint connection |
-| `MipNoDelegate` | Delegated: no connection owner can be asked: a file uploaded by hand (expected in this mode), a connector other than SharePoint, or an owner who lost access to the knowledge base |
+| `MipOwnerNotConnected` | Delegated: the connection owner's sign-in no longer works, or lacks the Rights Management consent. The owner reconnects the SharePoint connection. For a file attached in a conversation: the user connects or reconnects SharePoint for this agent, then attaches the file again |
+| `MipNoDelegate` | Delegated: no one's rights can be used: a file uploaded into a knowledge base (expected in this mode), a file attached in a conversation with an agent that has no SharePoint connector, a connector other than SharePoint, or an owner who lost access to the knowledge base |
 | `MipCrawlerNotAuthenticated` | Delegated: the platform refused the crawler's token. Check `global.platformServiceAccount` in both charts and `global.apiUrl` in `prismeai-apps`. If you renamed the releases or the crawler's ServiceAccount, set `global.platformServiceAccount.accounts.crawler.subject` in `prismeai-core`; if the crawler runs in another cluster, `global.platformServiceAccount.issuer`. The API gateway's `Rejected a platform service account token` log gives the cause in `reason`: a certificate or discovery error there means the cluster has no public OIDC discovery, see [Clusters without public OIDC discovery](/self-hosting/kubernetes/helm#clusters-without-public-oidc-discovery) |
 | `MipEngineWithoutRelay` | Delegated: the knowledge base's search engine does not know the platform's relay yet. The platform sets it when it is upgraded, if the search engine already runs v27.9.1 or later; otherwise contact support |
 | `MipRelayRequestRejected` | Delegated: the platform rejected the request. Check that the crawler and the platform run the same release; an isolated occurrence clears at the next synchronization |
@@ -192,6 +192,7 @@ Changing `MIP_MODE` does not re-check documents already indexed at once: reindex
 - **Temporary files hold decrypted content.** Some conversions write into `TMP_MEDIA_FOLDER` (default `/tmp/prismeai-crawler/`). Put it on a tmpfs or an encrypted volume, and keep it out of backups.
 - **Images of a protected document are not indexed**, only its text.
 - **Not decrypted:** Double Key Encryption, password-protected files, and PDFs in the older SharePoint IRM format.
+- **Conversation attachments (delegated mode):** if an agent has several connectors able to request a key, the first one is used. Once indexed, the content stays available in that conversation until it is deleted, even if the user later disconnects, and is never reindexed. A shared conversation only shares the messages: whoever opens it does not get access to the decrypted file.
 
 ## Related
 
