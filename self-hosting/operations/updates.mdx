@@ -18,7 +18,7 @@ Upgrading a self-hosted Prisme.ai platform to a new release always has **two pha
   **The order is not optional.** The product workspaces are bundled inside the `prismeai-workspaces` image of the release you are upgrading to. Pulling them before every service runs the target tag imports workspaces that the running runtime cannot execute.
 </Warning>
 
-A third step, [verifying the imports](#3-verify-the-imports), confirms the upgrade actually succeeded: an import that reports zero errors is what tells you the release is live.
+A third step, [verifying the imports](#3-verify-the-imports), confirms the upgrade actually succeeded: an import that reports zero errors is what tells you the release is live. Some releases add a fourth one, [release migrations](#4-run-the-release-migrations), that a super admin runs once the products are imported.
 
 ---
 
@@ -265,7 +265,7 @@ If the HTTP request times out, the response returns `{ "processing": true }` and
 Behavior that matters specifically on an upgrade (full mechanics in [Bulk import](/products/ai-builder/versioning#bulk-import)):
 
 - **Unchanged workspaces are skipped.** The platform compares a fingerprint of each workspace's files in the repository with the one recorded at its last import (`lastPull.contentHash`); `version.name` plays no part. On a patch release, most workspaces are legitimately reported as `skipped`. Pass `forceReimport: true` to reimport them anyway. The first import after upgrading to a release with this behavior reimports every workspace once.
-- **Local changes are discarded.** Imports always run with `discardLocalChanges: true`.
+- **Local changes are discarded.** Imports always run with `discardLocalChanges: true`. This includes the **Platform** workspace itself, which the `extended` group updates with the release migrations: automations edited by hand in it are replaced. Files uploaded to it are kept.
 - **Dependencies are ordered automatically.** Workspaces are topologically sorted through their `dependsOn` declarations inside each group.
 - **Only one bulk operation at a time.** The Platform workspace holds a cluster-wide write lock for the duration of the import.
 
@@ -329,6 +329,49 @@ Once the four groups are in, confirm the platform behaves:
     If you use Custom Code apps, run one automation that calls them: dependency installation restarts after an import.
   </Step>
 </Steps>
+
+## 4. Run the release migrations
+
+Some upgrades need a one-off migration of the data already on the platform, which the import cannot do by itself. They ship as automations of the **Platform** workspace, under `releases/<version>/`, where `<version>` is the upgrade the migration catches up on, which may be older than the release that ships it. A super admin runs them once every group is imported. Each one simulates by default, reports what it does in the Platform workspace **Activity** feed, and can be run again safely: it always reads what is left to do from the platform.
+
+### `releases/v27-11-0`: connectors installed before v27.11.0
+
+<Warning>
+  **Required on every platform where App+MCP connectors were installed before v27.11.0, including a platform already running v27.11.0.** Until it runs, the connectors' scheduled syncs fail and members cannot store a new token.
+</Warning>
+
+Since v27.11.0, a connector acts in a workspace only with the roles an owner [granted it](/products/ai-builder/integrations#granting-what-an-app-asks-for), and stores its members' tokens under its own name (`app:<source workspace id>:<name>`). The instances installed before have neither. The automation `releases/v27-11-0/migrate-secrets` grants them the roles their connector declares and moves their tokens under the new names, with the rights of the super admin who runs it.
+
+v27.11.0 itself does not include this automation: it ships with the release that follows. Its folder names the upgrade it catches up on, v27.11.0. On a platform already running v27.11.0, run it after importing the next release; on a platform coming from an older version, after importing the release you upgrade to. It is in the Platform workspace once the `extended` group of that release is imported.
+
+<Steps>
+  <Step title="Simulate">
+    In **Builder**, open the **Platform** workspace, automation `releases/v27-11-0/migrate-secrets`, and run it with its default arguments (`dryRun: true`). Nothing is written.
+  </Step>
+  <Step title="Read the report">
+    The **Activity** feed shows one `platform.migrate.batch` event per batch of 50 workspaces, then `platform.migrate.completed` with the totals: `granted`, `renamed`, `conflicts`, `skipped` (with a `reason` per instance) and `errors`.
+  </Step>
+  <Step title="Apply">
+    Run it with `{"dryRun": false, "installedBefore": "<ISO 8601 date>"}`, the date this platform first ran v27.11.0 or a later release, not the date of the release that brings the migration. Instances installed after that date were installed under the new model and are left to their owners, as any new installation. Without `installedBefore`, nothing is applied and a `platform.migrate.invalidInput` event says why.
+  </Step>
+  <Step title="Run it again later (optional)">
+    Once members had time to reconnect, run it again the same way: it moves what was stored under the old names in between, and otherwise finds nothing to do.
+  </Step>
+</Steps>
+
+Only the connectors shipped with the release, published by its import from their registered source workspace, are migrated. An instance is left to its workspace owner, who grants it from **Imports** as for a new installation, when migrating it automatically is not safe. The most common reasons:
+
+| `reason` | What to do |
+| --- | --- |
+| `endpoint_not_allowed`, `endpoint_unverifiable` | The instance points to a host outside the connector's provider (a self-hosted instance, for example), or the host cannot be read. The owner reviews the configuration and grants it |
+| `reserved_role`, `unknown_custom_role` | The workspace `security.yml` holds a rule the platform refuses to save, so no grant can be written. The owner fixes the rule, then you run the migration again |
+| `modified_by_hand`, `other_app_pending`, `differs_from_repo` | A role was changed by hand, another app of the instance waits for its owner, or the connector's published version does not ask what the release declares. The owner grants from **Imports**, or you re-import the release |
+| `installed_after_cutoff`, `pinned_version` | A new installation, or an instance pinned to an older version. The owner grants it, after updating it if pinned |
+| `sibling_blocked` | Another instance of the same connector in the workspace was left aside: the same answer applies to both |
+| `embedded_only` | The connector is only reached through another app that embeds it. The migration never grants through an app it does not trust: the owner grants from that app's page in **Imports** |
+| `claims_unknown` | An app installed in the workspace can no longer be resolved, so it may claim the same token names: the tokens are not moved, the grant still goes on. Uninstall or republish that app, then run the migration again |
+
+`errors` lists the calls that failed; running again picks up what is left. If a run stops, start it again with `page` set to the last batch reported plus one.
 
 ---
 
