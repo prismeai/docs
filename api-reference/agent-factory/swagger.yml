@@ -59,6 +59,8 @@ tags:
     description: Agent evaluation runs and results.
   - name: Push
     description: Mobile device registration for push notifications.
+  - name: Voice
+    description: Voice sessions with an agent (native voice relay).
   - name: Admin
     description: |
       GDPR operations called by the AI Insights admin screens. They require
@@ -445,7 +447,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Forbidden.
+          description: Forbidden, including a `tools[]` entry that reads a knowledge base the caller cannot read or that belongs to another organization (`details.rejected` lists them).
           content:
             application/json:
               schema:
@@ -463,7 +465,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '502':
-          description: Service account provisioning failed (agent record rolled back).
+          description: Service account provisioning failed (agent record rolled back) or `KNOWLEDGE_BASE_CHECK_FAILED` when storage could not be asked whether a knowledge base in `tools[]` is readable (nothing stored; retry).
           content:
             application/json:
               schema:
@@ -564,7 +566,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Forbidden.
+          description: Forbidden, including a `tools[]` entry that reads a knowledge base the caller cannot read or that belongs to another organization (`details.rejected` lists them).
           content:
             application/json:
               schema:
@@ -577,6 +579,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '405':
           description: Method not allowed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: '`KNOWLEDGE_BASE_CHECK_FAILED`: storage could not be asked whether a knowledge base in `tools[]` is readable. Nothing is stored; retry.'
           content:
             application/json:
               schema:
@@ -687,6 +695,10 @@ paths:
         Any `id:` carried by the file's frontmatter is ignored - round-trip
         re-imports always create a new agent unless the caller explicitly
         opts into a patch.
+
+        A knowledge base referenced by a tool is kept only when the caller
+        can read it and it belongs to the agent's organization; otherwise the
+        reference is emptied and reported in `warnings`.
       requestBody:
         required: true
         content:
@@ -742,7 +754,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '502':
-          description: Service account provisioning failed (agent record rolled back).
+          description: Service account provisioning failed (agent record rolled back) or `KNOWLEDGE_BASE_CHECK_FAILED` when storage could not be asked whether a knowledge base in `tools[]` is readable (nothing stored; retry).
           content:
             application/json:
               schema:
@@ -757,7 +769,7 @@ paths:
     get:
       tags: [Agents]
       operationId: resolveCitationSourceUrl
-      summary: Resolve a file_search citation link (302 redirect)
+      summary: Resolve a file_search citation link (302 redirect, or JSON with redirect=0)
       description: |
         Stable, permanent link embedded in file_search `url_citation`
         annotations for `uploaded_file` documents (web pages carry their
@@ -767,6 +779,9 @@ paths:
         fresh short-lived URL from storage as a trusted source, and
         302-redirects to it. Minting happens per click, so this link never
         expires even though the native URL it resolves to is short-lived.
+        With `redirect=0` it answers 200 with the resolved URL instead, for
+        clients that hold their session as a Bearer token, such as an
+        embedded chat: fetch with the token, then open `url`.
       parameters:
         - name: agentId
           in: path
@@ -780,6 +795,7 @@ paths:
           schema:
             type: string
             maxLength: 128
+            pattern: '^[a-zA-Z0-9_-]+$'
           description: The file_search knowledge base the cited document belongs to.
         - name: document_id
           in: query
@@ -787,8 +803,32 @@ paths:
           schema:
             type: string
             maxLength: 128
+            pattern: '^[a-zA-Z0-9_-]+$'
           description: The cited document id.
+        - name: redirect
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ['0']
+          description: '`0` returns the resolved URL as JSON instead of redirecting to it.'
       responses:
+        '200':
+          description: 'Resolved URL, returned when `redirect=0`. Sent with `Cache-Control: no-store`.'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url]
+                properties:
+                  url:
+                    type: string
+                    format: uri
+                    description: Short-lived URL of the document, openable without credentials.
+                  expires_at:
+                    type: integer
+                    nullable: true
+                    description: Unix seconds after which `url` stops working; resolve again after it.
         '302':
           description: |
             Redirect to the freshly-minted short-lived native URL
@@ -2065,7 +2105,9 @@ paths:
       summary: Delete all conversations for the caller on this agent
       description: |
         Cascades a bulk delete: all caller-owned conversations on this
-        agent, their tasks, and their artifact versions / artifacts.
+        agent, their tasks, and their internal `tool_result` artifacts.
+        Canvases are NOT deleted: they are detached (`conversation_id` set
+        to null) and stay listed by `GET /v1/artifacts`.
         Emits `conversations.deleted.all` for cache invalidation.
       parameters:
         - name: agentId
@@ -2138,6 +2180,18 @@ paths:
           schema:
             type: string
           description: 1-indexed page number for the task-message history.
+        - name: message_id
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+          description: |
+            Return the page (of `limit` tasks) holding the task whose history
+            has this message, instead of `page`; with `limit=1`, that task
+            alone. The response's `page` says which page was returned. An
+            unknown message keeps the requested page, with
+            `message_found: false`.
       responses:
         '200':
           description: Conversation + messages.
@@ -2235,7 +2289,11 @@ paths:
     delete:
       tags: [Conversations]
       operationId: deleteConversation
-      summary: Delete a single conversation (cascades to tasks + artifacts)
+      summary: Delete a single conversation (cascades to tasks + tool results)
+      description: |
+        Deletes the conversation, its tasks and its internal `tool_result`
+        artifacts. Its canvases are detached (`conversation_id` set to null)
+        and stay listed by `GET /v1/artifacts`.
       parameters:
         - name: agentId
           in: path
@@ -2546,8 +2604,8 @@ paths:
         Parts are discriminated by field presence: `TextPart` (`text`),
         `FilePart` (`url` or `raw`), `DataPart` (`data`).
 
-        An always-on rate-limit floor (200/h per user) applies, plus any
-        agent-configured limit. The HITL approval flow is supported and
+        An agent-configured rate limit applies when set (off by default);
+        LLM usage is bounded by llm-gateway's governance quotas. The HITL approval flow is supported and
         will park the task in `input-required` until resolved through
         `/v1/agents/{agentId}/tasks/{taskId}/resolve`.
 
@@ -2564,7 +2622,9 @@ paths:
         MESSAGE_IN_PROGRESS` and names the conversation it is writing to.
         The body of a replay is not compared with the first one: a different
         message under the same key still gets the first answer. Replays count
-        against the rate limits. The body's `message_id` plays no part in this. **Not supported on
+        against the rate limits. An LLM `429` (quota or provider rate limit) is
+        not stored: it frees the key, so a retry with the same key after
+        `Retry-After` runs the message again. The body's `message_id` plays no part in this. **Not supported on
         `messages/stream`**: a streamed send is always executed.
       parameters:
         - name: agentId
@@ -2642,11 +2702,59 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '429':
-          description: Rate limit exceeded (200/h floor or agent-configured).
+          description: |
+            Rate limit exceeded. Two cases, both with `error: RATE_LIMITED` and
+            `details.retryAfter` (seconds to wait before retrying):
+            - the agent-configured limit (`config.rateLimits`, off by default) - plain `Error` body;
+            - the agent's LLM call was refused with a 429 by llm-gateway: a quota
+              (`RPM_EXCEEDED`, `TPM_EXCEEDED`, `MONTHLY_TOKENS_EXCEEDED`,
+              `MONTHLY_COST_EXCEEDED`) or every provider model rate limited
+              (`RATE_LIMITED`). The body also carries the failed `task`
+              (`status.state: failed`), `details.code` names the refusal and
+              `details.scope` the quota scope. `retryAfter` defaults to 60 when the
+              gateway gave none, and is also sent as a `Retry-After` header (whole
+              seconds, rounded up). `message` stays generic (`LLM rate limit
+              exceeded`), while the failed `task` carries the gateway's own refusal
+              as its agent message: its text and part `metadata.details` include
+              the quota figures (metric, limit, remaining). This is deliberate: the
+              caller only ever sees its own task.
+
+            Retrying after an LLM refusal is not idempotent. Like any message
+            without `taskId`, the retry (same `contextId`) opens a new task in the
+            conversation; the refused task stays there with `status.state: failed`
+            and its user message. When the refusal came before the agent's first
+            LLM answer (no tool run, the usual quota case), the refused task is left
+            out of the history the model receives, so the retried message reaches
+            it once. When it came later in the agent loop, the refused task is
+            replayed with its user message and the tool calls already made: the
+            model sees the message twice along with those tool results, and may
+            still call the same tools again. A send carrying
+            `message.metadata.clientMessageId` is no exception: the refusal is
+            not stored against the key, so the retry with the same key runs the
+            agent (a new task, no `task.replayed`).
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying (LLM refusal case).
+              schema:
+                type: integer
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/MessageSendQuotaError'
+              example:
+                error: RATE_LIMITED
+                message: LLM rate limit exceeded
+                details:
+                  retryAfter: 10.617
+                  code: TPM_EXCEEDED
+                  scope: user
+                task:
+                  id: task_xxx
+                  contextId: ctx_xxx
+                  status:
+                    state: failed
   /v1/agents/{agentId}/messages/stream:
     post:
       tags: [Messages]
@@ -3024,9 +3132,37 @@ paths:
       operationId: cancelTask
       summary: Cancel a running task (A2A)
       description: |
-        Sets the task `status.state` to `canceled` and stamps a
-        `_completed_at`. Tasks already in `completed` or `canceled`
-        return a 4xx.
+        Stops a running answer (#345). Only the task's owner can cancel it.
+        Sets `status.state` to `canceled` (stamps `_completed_at`, drops a held
+        `pending_approval`); the agent loop re-reads that state before every
+        model call and every tool chunk and stops there, keeping the text already
+        streamed as an interrupted answer. For a root task (its turn was started
+        by a client, not by another workspace) the runtime is also asked to abort
+        the execution processing it (`abort_requested: true`).
+
+        Never changes a finished task: a task already `completed`, `failed`,
+        `rejected`, `blocked` or `canceled` answers 200 with `canceled: false`
+        and its current `status`. Through A2A `tasks/cancel`, a finished task
+        other than `canceled` answers `TaskNotCancelableError` (-32002).
+
+        Deliberate gap with A2A: `tasks/cancel` on a task already `canceled`
+        answers the task (state `canceled`) instead of
+        `TaskNotCancelableError`. A second Stop (a double click, a retry
+        after a network cut) is then a success, not an error to show.
+
+        Body `discard: true` also drops the turn from the conversation (LLM
+        history, transcript, share, task list), including a turn already
+        finished, whose state does not change.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                discard:
+                  type: boolean
+                  description: Drop the turn from the conversation. It stays readable by id and counts in usage.
       parameters:
         - name: agentId
           in: path
@@ -3042,17 +3178,11 @@ paths:
             maxLength: 128
       responses:
         '200':
-          description: Task canceled.
+          description: 'Task canceled by this call (`canceled: true`), or already terminal and left unchanged (`canceled: false`).'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/TaskCancelResult'
-        '400':
-          description: Task is already terminal (`completed` or `canceled`).
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
         '401':
           description: Authentication required.
           content:
@@ -3198,10 +3328,13 @@ paths:
     get:
       tags: [Artifacts]
       operationId: listArtifacts
-      summary: List artifacts owned by the caller
+      summary: List canvases owned by the caller
       description: |
-        List artifacts the authenticated user owns, optionally filtered
-        by `agent_id`, `conversation_id`, and `artifact_type`.
+        List the canvases the authenticated user owns, optionally filtered
+        by `agent_id`, `conversation_id`, `artifact_type` and a title
+        `search`. Internal `tool_result` artifacts are never listed. A canvas
+        whose conversation was deleted is still listed, with a null
+        `conversation_id`.
       parameters:
         - name: agent_id
           in: query
@@ -3220,21 +3353,37 @@ paths:
           required: false
           schema:
             type: string
-            maxLength: 64
+            maxLength: 256
+          description: One artifact type, or several separated by commas (e.g. `code,slides`). `tool_result` is ignored.
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 200
+          description: Case-insensitive search on the title, matched as literal text.
+        - name: sort
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [updated, created, title]
+          description: Sort order, most recently edited (content or title; detaching a canvas from a deleted conversation is not an edit), most recently created (default), or title A→Z.
         - name: limit
           in: query
           required: false
           schema:
             type: string
-          description: Page size (default 50).
+          description: Page size (default 50, max 100).
         - name: page
           in: query
           required: false
           schema:
             type: string
+          description: 1-based page number (default 1).
       responses:
         '200':
-          description: Page of artifacts.
+          description: Page of canvases.
           content:
             application/json:
               schema:
@@ -3862,6 +4011,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JsonRpcErrorEnvelope'
+        '429':
+          description: |
+            `tasks/send` only: `messages/send` answered 429 (rate limit, or the
+            agent's LLM call refused by llm-gateway - see `POST
+            /v1/agents/{agentId}/messages/send`). JSON-RPC error envelope with
+            `error.code: -32000`, a readable `error.message`, and `error.data`
+            carrying `code: RATE_LIMITED`, `details` (`retryAfter`, plus `code` /
+            `scope` for an LLM refusal) and, for an LLM refusal, the failed `task`.
+            `error.message` is the generic one of `messages/send`, but
+            `error.data.task` holds the gateway's full refusal text and details
+            (quota metric, limit, remaining) in its agent message: accepted, since
+            it is the caller's own task.
+            The `Retry-After` header is set for an LLM refusal. Other `messages/send`
+            errors (403, 404, 409) keep their HTTP status the same way.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcErrorEnvelope'
         '401':
           description: Authentication required.
           content:
@@ -4030,7 +4197,7 @@ paths:
               type: file_search
               name: test_file_search
               description: Test file search tool
-              vector_store_id: vs_test_123
+              vector_store_id: vs_0bd1687755e74937a443cd21632f1641
               catalog_id: template-file-search
       responses:
         '200':
@@ -4040,7 +4207,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Tool'
         '400':
-          description: Validation error (invalid type, bad tool name, missing fields).
+          description: Validation error (invalid type, bad tool name, missing fields, malformed `tool_filter`, unknown `mcp` `catalog_id`). A `tool_filter` on a non-`mcp` tool is ignored here.
           content:
             application/json:
               schema:
@@ -4052,7 +4219,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Forbidden.
+          description: Forbidden, including a tool that reads a knowledge base the caller cannot read or that belongs to another organization (`details.rejected` lists it).
           content:
             application/json:
               schema:
@@ -4071,6 +4238,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: A tool with the same name already exists on this agent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: '`KNOWLEDGE_BASE_CHECK_FAILED`: storage could not be asked whether a knowledge base the tool reads is readable. Nothing is stored; retry.'
           content:
             application/json:
               schema:
@@ -4120,6 +4293,79 @@ paths:
                 $ref: '#/components/schemas/Error'
         '405':
           description: Method not allowed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    patch:
+      tags: [Tools]
+      operationId: updateAgentTool
+      summary: Update a tool attached to an agent
+      description: |
+        Shallow-merges the body into the entry (matched by `id`, or by `name`
+        when it has none). `id`, `type`, `catalog_id`, `auth` and `icon_url`
+        are ignored: they stay as attached. The resulting `tools[]` is checked
+        like `PATCH /v1/agents/{agentId}` (tool names, `tool_filter` shape,
+        knowledge base access). When the agent is published,
+        `has_draft_changes` is set to `true`. Returns the updated entry.
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 64
+        - name: toolId
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ToolPatchInput'
+      responses:
+        '200':
+          description: Updated tool entry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tool'
+        '400':
+          description: Invalid tool name or `tool_filter` (`VALIDATION_ERROR`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden, or a knowledge base the caller cannot read / from another organization.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Tool not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The new `name` is already used by another entry of the agent (`DUPLICATE_NAME`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The knowledge base check could not reach storage (`KNOWLEDGE_BASE_CHECK_FAILED`).
           content:
             application/json:
               schema:
@@ -4184,7 +4430,7 @@ paths:
         Runs the server's `tools/list` and returns each advertised tool with
         the `canonical_name` the model calls it by (the name a
         `tool_permissions` rule must target to reach that tool), plus its
-        `inputSchema` and `annotations` exactly as published. `canonical_name`
+        `title`, `inputSchema` and `annotations` exactly as published. `canonical_name`
         is computed by the runtime's own naming helper: consume it, never
         derive it.
 
@@ -4195,7 +4441,34 @@ paths:
         Only `mcp` entries have capabilities: any other type is a `400`. The
         list is served from the same per-server cache the runtime uses, with
         the same rule: never cached for auth-bearing catalog entries.
+        `refresh=true` skips the cache read (a successful listing still
+        refreshes it); it is honored in the editor view only.
+
+        Tool selection: each item says whether the agent exposes it
+        (`enabled`: passes the organization ceiling, i.e. the `tool_filter` of
+        the entry's capabilities catalog row, AND the entry's own
+        `tool_filter`) and whether the ceiling alone hides it
+        (`org_blocked`). With `x-draft-mode: true` and edit rights, the entry
+        is read from the draft and every item is listed; otherwise it is read
+        from the published configuration (when the agent has one) and only the
+        exposed items are listed. Like `GET /v1/agents/{agentId}`, an agent
+        that was never published answers `404 AGENT_NOT_PUBLISHED` to a caller
+        who can neither edit it nor was granted it by a share.
       parameters:
+        - name: x-draft-mode
+          in: header
+          required: false
+          schema:
+            type: string
+            enum: ['true']
+          description: Resolve the entry as its editor does (draft configuration, every item listed).
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ['true']
+          description: Bypass the tools cache and list the server again (editor view only, ignored otherwise).
         - name: agentId
           in: path
           required: true
@@ -4234,7 +4507,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: Tool not found.
+          description: Tool not found, or `AGENT_NOT_PUBLISHED` (see above).
           content:
             application/json:
               schema:
@@ -4728,6 +5001,317 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /v1/voice/availability:
+    get:
+      tags: [Voice]
+      operationId: getVoiceAvailability
+      summary: Tell whether the signed-in user can open a voice session
+      description: |
+        Runs the checks of a real voice session for the active organization of the
+        request: a signed-in user, voice allowed by the organization (AI
+        Governance), the `audio-transcriptions` permission, and an
+        allowed transcription model served by a supported provider. Nothing of the
+        session configuration is returned.
+
+        With `voices=true`, an available session also lists in `voices` the
+        voices of the catalog the organization offers in `language`: those of the
+        enabled speech models visible to it, in its allowed models and granted by
+        the caller's role and API key, in its `settings.llm.voices.allowed` when
+        it lists some, that speak the language or are multilingual. A session
+        asked with one of them (the `voice` query parameter of the voice
+        WebSocket, a one-off override for that session) reads the answers with
+        it, unless the provider of that voice is not configured on the platform:
+        the session then takes the next voice (the member's choice, see
+        `/v1/voice/preference`, the agent's voice, the organization's default
+        for the language, its fallback, then the platform's voice: its catalog
+        voice when the organization offers it, else its Azure voice). To keep a
+        member's voice across sessions and devices, record it with
+        `PUT /v1/voice/preference` rather than sending it here.
+
+        The check consumes no voice quota, so it cannot tell that one is reached:
+        a session refused for its quota closes with `QUOTA_EXCEEDED`. When the
+        answer is `available: true`, open the session on
+        `wss://{host}/v2/workspaces/slug:agent-factory/ws/v1/agents/{agentId}`.
+      parameters:
+        - name: voices
+          in: query
+          required: false
+          description: '`true` to list the voices offered in `voices`.'
+          schema:
+            type: string
+            enum: ['true']
+        - name: language
+          in: query
+          required: false
+          description: Language of the session, an ISO 639-1 code or a language tag (`fr-FR` or `fr_FR` counts as `fr`); `fr` when absent or not a language tag. The listed voices speak it.
+          schema:
+            type: string
+            example: fr
+      responses:
+        '200':
+          description: Availability for the caller. A refusal is not an HTTP error.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [available]
+                properties:
+                  available:
+                    type: boolean
+                  voices:
+                    type: array
+                    description: With `voices=true`, when available, the voices offered to the caller in `language`.
+                    items:
+                      type: object
+                      properties:
+                        ref:
+                          type: string
+                          description: The voice reference, `<model_id>/<voice_id>`, to ask a session for.
+                        model_id:
+                          type: string
+                        id:
+                          type: string
+                        name:
+                          type: string
+                        languages:
+                          type: array
+                          items:
+                            type: string
+                        multilingual:
+                          type: boolean
+                        gender:
+                          type: string
+                          enum: [female, male, neutral]
+                        provider:
+                          type: string
+                          enum: [azure_speech, openai, elevenlabs]
+                        outside_eu:
+                          type: boolean
+                  reason:
+                    type: string
+                    description: |
+                      Why not, when `available` is false: `FORBIDDEN` (no signed-in
+                      user, or no `audio-transcriptions` permission),
+                      `VOICE_DISABLED` (the organization turned voice off),
+                      `MODEL_NOT_ALLOWED` or `NO_TRANSCRIPTION_MODEL` (governance of
+                      the organization), `UNSUPPORTED_PROVIDER` (the transcription
+                      model is not served by a supported provider), `UNAVAILABLE`
+                      otherwise.
+              example:
+                available: false
+                reason: FORBIDDEN
+  /v1/voice/preference:
+    parameters:
+      - name: language
+        in: query
+        required: false
+        description: Language of the session (ISO 639-1 or a language tag) that `active`, `default` and `voices` are given for; every language when absent.
+        schema:
+          type: string
+          maxLength: 16
+          example: fr
+    get:
+      tags: [Voice]
+      operationId: getVoicePreference
+      summary: Read the voice the signed-in member chose, and the voices offered
+      description: |
+        The voice the member chose for voice sessions, kept on the server so that
+        it follows them on every device. A session reads, in order: the voice
+        asked on the session itself (the `voice` query parameter of the voice
+        WebSocket, a one-off override for that session, which the voice pickers
+        do not send), the member's choice, the agent's voice, the
+        organization's default for the language, its fallback voice, the
+        platform's voice. A voice that is no longer offered, or that does not
+        speak the session's language, is skipped.
+
+        With `agent_id`, `default` takes that agent's voice into account (when
+        the caller may read the agent).
+      parameters:
+        - name: agent_id
+          in: query
+          required: false
+          description: The agent the picker is opened for.
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        '200':
+          description: The member's choice and the voices offered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicePreference'
+        '401':
+          description: No signed-in user.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: No `audio-transcriptions` permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      tags: [Voice]
+      operationId: setVoicePreference
+      summary: Record the voice or the speech rate the signed-in member chose
+      description: |
+        Changes the fields given, each on its own: a field left out keeps its
+        value, null goes back to the default. `voice` must be offered by the
+        member's organization, in any language; a session that it does not
+        speak skips it. `rate` is kept between 0.5 and 2; a voice session reads
+        it when the client sends no rate of its own.
+      parameters:
+        - name: agent_id
+          in: query
+          required: false
+          description: The agent the picker is opened for, as for GET.
+          schema:
+            type: string
+            maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                voice:
+                  type: string
+                  nullable: true
+                  maxLength: 300
+                  description: The voice, `<model_id>/<voice_id>` (a `ref` of `voices`), or null for the default.
+                rate:
+                  type: number
+                  nullable: true
+                  description: The speech rate, a multiplier of the voice's own (kept between 0.5 and 2, rounded to two decimals), or null for the voice's own.
+                  example: 1.25
+      responses:
+        '200':
+          description: Recorded; the same answer as GET.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicePreference'
+        '400':
+          description: '`VOICE_NOT_OFFERED`: the organization does not offer this voice. `INVALID_RATE`: the rate is no number. `INVALID_BODY`: neither `voice` nor `rate`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [Voice]
+      operationId: resetVoicePreference
+      summary: Go back to the default voice and speech rate
+      responses:
+        '200':
+          description: Reset; the same answer as GET, `voice` and `rate` null.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicePreference'
+  /v1/push/devices:
+    post:
+      tags: [Push]
+      operationId: registerPushDevice
+      summary: Register the signed-in user's mobile device for push notifications
+      description: |
+        Stores the device's APNs or FCM token and its notification key (RFC 8291),
+        sealed at rest. Registering again with the same `device_id` updates it. A
+        former registration of the same token, whichever the account, is replaced.
+        The app draws a `device_id` at sign-in and forgets it at sign-out; on `409`
+        it draws a new one and retries. Org API keys are refused.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [device_id, platform, token, p256dh, auth]
+              properties:
+                device_id:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{16,64}$'
+                platform:
+                  type: string
+                  enum: [ios, android]
+                token:
+                  type: string
+                  description: APNs or FCM token.
+                p256dh:
+                  type: string
+                  description: Uncompressed P-256 public key, base64url.
+                auth:
+                  type: string
+                  description: 16-byte secret, base64url.
+                environment:
+                  type: string
+                  enum: [production, development]
+                  description: APNs environment. Required on iOS, refused on Android.
+                topic:
+                  type: string
+                  description: APNs topic (the app bundle id). iOS only.
+      responses:
+        '204':
+          description: Device registered.
+        '400':
+          description: Invalid registration. `error` names the field (`InvalidToken`, `InvalidKey`, ...).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Not a user credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: This `device_id` belongs to another account (`error` is `DeviceIdTaken`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Push notifications are not configured on this instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [Push]
+      operationId: forgetPushDevice
+      summary: Forget one of the signed-in user's devices
+      description: Called at sign-out. Only the owner of the device can forget it.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: device_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Device forgotten, or it was not registered for this user.
+        '400':
+          description: '`device_id` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Not a user credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v1/admin/user-deletion:
     post:
       tags: [Admin]
@@ -4866,105 +5450,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
-  /v1/push/devices:
-    post:
-      tags: [Push]
-      operationId: registerPushDevice
-      summary: Register the signed-in user's mobile device for push notifications
-      description: |
-        Stores the device's APNs or FCM token and its notification key (RFC 8291),
-        sealed at rest. Registering again with the same `device_id` updates it. A
-        former registration of the same token, whichever the account, is replaced.
-        The app draws a `device_id` at sign-in and forgets it at sign-out; on `409`
-        it draws a new one and retries. Org API keys are refused.
-      security:
-        - BearerAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [device_id, platform, token, p256dh, auth]
-              properties:
-                device_id:
-                  type: string
-                  pattern: '^[A-Za-z0-9_-]{16,64}$'
-                platform:
-                  type: string
-                  enum: [ios, android]
-                token:
-                  type: string
-                  description: APNs or FCM token.
-                p256dh:
-                  type: string
-                  description: Uncompressed P-256 public key, base64url.
-                auth:
-                  type: string
-                  description: 16-byte secret, base64url.
-                environment:
-                  type: string
-                  enum: [production, development]
-                  description: APNs environment. Required on iOS, refused on Android.
-                topic:
-                  type: string
-                  description: APNs topic (the app bundle id). iOS only.
-      responses:
-        '204':
-          description: Device registered.
-        '400':
-          description: Invalid registration. `error` names the field (`InvalidToken`, `InvalidKey`, ...).
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '403':
-          description: Not a user credential.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '409':
-          description: This `device_id` belongs to another account (`error` is `DeviceIdTaken`).
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '503':
-          description: Push notifications are not configured on this instance.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-    delete:
-      tags: [Push]
-      operationId: forgetPushDevice
-      summary: Forget one of the signed-in user's devices
-      description: Called at sign-out. Only the owner of the device can forget it.
-      security:
-        - BearerAuth: []
-      parameters:
-        - name: device_id
-          in: query
-          required: true
-          schema:
-            type: string
-      responses:
-        '204':
-          description: Device forgotten, or it was not registered for this user.
-        '400':
-          description: '`device_id` is missing.'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '403':
-          description: Not a user credential.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
 components:
   securitySchemes:
     BearerAuth:
@@ -5000,6 +5485,79 @@ components:
         invocation and delivered to the hook target in `callback.token`.
         `Authorization: Bearer cbt_...` is also accepted.
   schemas:
+    VoicePreference:
+      type: object
+      required: [voice, rate, active, default, voices]
+      properties:
+        voice:
+          type: string
+          nullable: true
+          description: The voice the member chose, `<model_id>/<voice_id>`; null for the default.
+        rate:
+          type: number
+          nullable: true
+          description: The speech rate the member chose, a multiplier of the voice's own (0.5 to 2); null for the voice's own. A voice session reads it when the client sends no rate.
+          example: 1.25
+        active:
+          type: boolean
+          description: Whether a session in `language` reads the member's choice (the organization still offers it and it speaks the language); false without a choice.
+        default:
+          type: object
+          description: The voice a session reads without the member's choice. A session also skips a catalog voice whose provider is not configured, which this answer does not check.
+          properties:
+            ref:
+              type: string
+              nullable: true
+              description: Its reference; null for the platform's voice outside the catalog.
+            name:
+              type: string
+            source:
+              type: string
+              enum: [agent, org_language, org_fallback, platform]
+        voices:
+          type: array
+          description: The voices the organization offers in `language`, as `GET /v1/voice/availability?voices=true` lists them.
+          items:
+            type: object
+            properties:
+              ref:
+                type: string
+              model_id:
+                type: string
+              id:
+                type: string
+              name:
+                type: string
+              languages:
+                type: array
+                items:
+                  type: string
+              multilingual:
+                type: boolean
+              gender:
+                type: string
+              provider:
+                type: string
+              outside_eu:
+                type: boolean
+      example:
+        voice: openai-tts/nova
+        active: true
+        default:
+          ref: openai-tts/alloy
+          name: Alloy
+          source: org_language
+        voices:
+          - ref: openai-tts/alloy
+            model_id: openai-tts
+            id: alloy
+            name: Alloy
+            languages: [fr-FR]
+          - ref: openai-tts/nova
+            model_id: openai-tts
+            id: nova
+            name: Nova
+            languages: [fr-FR]
     # ----------------------------------------------------------------
     # Common envelopes
     # ----------------------------------------------------------------
@@ -5080,6 +5638,8 @@ components:
           type: integer
         tasks_archive_deleted:
           type: integer
+        push_devices_deleted:
+          type: integer
         memories_deleted:
           type: integer
         storage_files_deleted:
@@ -5102,6 +5662,7 @@ components:
         access_requests_deleted: 0
         agent_bindings_deleted: 4
         tasks_archive_deleted: 5
+        push_devices_deleted: 1
         memories_deleted: 6
         storage_files_deleted: 2
         storage_vector_stores_deleted: 1
@@ -5125,6 +5686,7 @@ components:
             access_requests: { type: array, items: { type: object, additionalProperties: true } }
             agent_bindings: { type: array, items: { type: object, additionalProperties: true } }
             tasks_archive: { type: array, items: { type: object, additionalProperties: true } }
+            push_devices: { type: array, items: { type: object, additionalProperties: true } }
             agents: { type: array, items: { type: object, additionalProperties: true } }
             memories: { type: array, items: { type: object, additionalProperties: true } }
             files: { type: array, items: { type: object, additionalProperties: true } }
@@ -5150,6 +5712,7 @@ components:
           access_requests: []
           agent_bindings: []
           tasks_archive: []
+          push_devices: []
           agents: []
           memories: []
           files: []
@@ -5163,6 +5726,7 @@ components:
           access_requests: 0
           agent_bindings: 0
           tasks_archive: 0
+          push_devices: 0
           agents: 0
           memories: 0
           files: 0
@@ -5409,6 +5973,14 @@ components:
               type: integer
         canvas_enabled:
           type: boolean
+        conversation_file_tools_enabled:
+          type: boolean
+          description: Opt-in. Exposes the read tools of the Knowledge MCP on the files attached to the current conversation.
+        voice:
+          type: string
+          nullable: true
+          maxLength: 300
+          description: "The agent's voice for voice sessions, a catalog reference `<model_id>/<voice_id>`, read after the member's own choice (`/v1/voice/preference`) and before the organization's default. Takes effect on publish."
         visibility:
           type: string
           enum: [public, private, restricted]
@@ -5563,9 +6135,9 @@ components:
             additionalProperties: true
         max_turns:
           type: integer
-          minimum: 1
+          minimum: 0
           nullable: true
-          description: Persisted only when provided; otherwise the workspace default applies (max_turns has no profile default). 0 and negative values are rejected.
+          description: Persisted only when provided and positive; otherwise the workspace default applies (max_turns has no profile default). 0 means the default, like null or omission. Negative values are rejected.
         token_budget:
           type: integer
           description: Overrides the profile default when provided.
@@ -5645,9 +6217,9 @@ components:
           description: Send null to remove the per-agent limit (the LLM Gateway limit applies).
         max_turns:
           type: integer
-          minimum: 1
+          minimum: 0
           nullable: true
-          description: Send null to reset to the workspace default (max_turns has no profile default). 0 and negative values are rejected.
+          description: Send null or 0 to reset to the workspace default (max_turns has no profile default). Negative values are rejected.
         token_budget:
           type: integer
           nullable: true
@@ -5659,6 +6231,14 @@ components:
           description: Send null or 0 to reset to the workspace default (tool_call_budget has no profile default). Negative values are rejected.
         canvas_enabled:
           type: boolean
+        conversation_file_tools_enabled:
+          type: boolean
+          description: Opt-in. Exposes the read tools of the Knowledge MCP on the files attached to the current conversation.
+        voice:
+          type: string
+          nullable: true
+          maxLength: 300
+          description: "The agent's voice for voice sessions, a catalog reference `<model_id>/<voice_id>` among the voices the caller's organization offers (`GET /v1/voice/preference` lists them), else 400 `VOICE_NOT_OFFERED`; `null` removes it. Like the rest of the configuration, it takes effect on publish. A voice the organization stops offering is skipped by the sessions."
         visibility:
           type: string
           enum: [public, private, restricted]
@@ -5730,6 +6310,26 @@ components:
               description: |
                 Indicates whether the call created a new agent or patched
                 an existing one (based on `target_agent_id`).
+            warnings:
+              type: array
+              description: |
+                Knowledge bases unlinked during the import because the caller
+                cannot read them or they belong to another organization (an id
+                from another environment included). The tool is kept with its
+                `vector_store_id` (or Knowledge Explorer `server`) emptied.
+              items:
+                type: object
+                properties:
+                  code:
+                    type: string
+                    example: KNOWLEDGE_BASE_UNLINKED
+                  tool:
+                    type: string
+                  knowledge_base_id:
+                    type: string
+                  reason:
+                    type: string
+                    enum: [not_readable, other_organization, invalid_id]
     AgentUnpublishResponse:
       type: object
       properties:
@@ -6142,7 +6742,7 @@ components:
           additionalProperties: true
         limits:
           type: object
-          description: 'Per-message limits the profile sets by default — `token_budget`, plus `cost_budget_usd` and `max_delegation_depth` on the higher profiles. `max_turns` and the tool call budget are not profile limits (no `tool_calls` key): they are workspace-wide defaults an agent can override.'
+          description: 'Per-message limits the profile sets by default - `token_budget`, plus `cost_budget_usd` and `max_delegation_depth` on the higher profiles. `max_turns` and the tool call budget are not profile limits (no `tool_calls` key): they are workspace-wide defaults an agent can override.'
           additionalProperties: true
         use_cases:
           type: array
@@ -6181,6 +6781,7 @@ components:
           type: string
         catalog_id:
           type: string
+          description: Capabilities catalog entry the tool was added from. Fixed once the tool is attached - a tools array sent back through `PATCH /v1/agents/{agentId}` keeps the stored value - because the organization ceiling of an `mcp` entry is read through it. An `mcp` entry without one (a custom server) has no organization ceiling.
         auth:
           type: object
           additionalProperties: true
@@ -6204,6 +6805,81 @@ components:
           type: object
           additionalProperties: true
           description: JSON Schema describing the function tool's parameters.
+        tool_filter:
+          $ref: '#/components/schemas/ToolFilter'
+    ToolFilter:
+      type: object
+      nullable: true
+      description: |
+        MCP tool selection (`mcp` entries). Names are the server's own tool
+        names (`tools/list` `name`), never the `<parent>__<child>` canonical
+        name. `allow`: only the listed tools are exposed, tools the server adds
+        later stay hidden. `deny`: the listed tools are hidden, the others are
+        exposed. Absent or `null`: every tool is exposed. An organization
+        ceiling (the same shape on the capabilities catalog entry) applies on
+        top; a tool must pass both. On any other tool type it is refused
+        (400), except by `POST /v1/agents/{agentId}/tools`, which ignores it.
+      required: [mode, tools]
+      properties:
+        mode:
+          type: string
+          enum: [allow, deny]
+        tools:
+          type: array
+          items:
+            type: string
+            minLength: 1
+    ToolPatchInput:
+      type: object
+      description: |
+        Fields to merge into a tool entry. `id`, `type`, `catalog_id`, `auth`
+        and `icon_url` are ignored if sent. `null` clears a field (`name` excepted).
+      properties:
+        name:
+          type: string
+          maxLength: 128
+          pattern: '^[a-zA-Z0-9_-]+$'
+        display_name:
+          type: string
+          nullable: true
+          maxLength: 256
+        description:
+          type: string
+          nullable: true
+          maxLength: 4096
+        vector_store_id:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: '`file_search` only. A knowledge base the caller can read, in the agent''s organization (403 otherwise).'
+        max_num_results:
+          type: number
+          nullable: true
+        server:
+          type: string
+          nullable: true
+          maxLength: 2048
+        headers:
+          type: object
+          nullable: true
+          additionalProperties: true
+        scope:
+          type: string
+          nullable: true
+          maxLength: 256
+        allowSelfSignedCert:
+          type: boolean
+          nullable: true
+        url:
+          type: string
+          nullable: true
+          maxLength: 2048
+        parameters:
+          type: object
+          nullable: true
+          additionalProperties: true
+        tool_filter:
+          $ref: '#/components/schemas/ToolFilter'
     ToolAddInput:
       type: object
       required: [type]
@@ -6218,13 +6894,16 @@ components:
           pattern: '^[a-zA-Z0-9_-]+$'
         display_name:
           type: string
+          nullable: true
           maxLength: 256
         description:
           type: string
+          nullable: true
           maxLength: 4096
         catalog_id:
           type: string
           maxLength: 128
+          description: Capabilities catalog entry to add the tool from. For an `mcp` tool it must exist in the catalogue (400 otherwise).
         auth:
           type: object
           additionalProperties: true
@@ -6234,7 +6913,7 @@ components:
         vector_store_id:
           type: string
           maxLength: 128
-          description: Required for `file_search`.
+          description: Required for `file_search`. A knowledge base the caller can read, in the agent's organization (403 otherwise).
         server:
           type: string
           maxLength: 2048
@@ -6253,6 +6932,8 @@ components:
           type: object
           additionalProperties: true
           description: JSON Schema describing the function tool's parameters.
+        tool_filter:
+          $ref: '#/components/schemas/ToolFilter'
     ToolListResponse:
       type: object
       properties:
@@ -6270,6 +6951,11 @@ components:
         name:
           type: string
           description: Tool name exactly as the server advertises it (what `tools/call` receives).
+        title:
+          type: string
+          description: |
+            Display name the server gives the tool (MCP `title`), absent when it
+            publishes none. Show `title`, then `annotations.title`, then `name`.
         canonical_name:
           type: string
           pattern: '^[a-zA-Z0-9_-]{1,64}$'
@@ -6294,8 +6980,14 @@ components:
           additionalProperties: true
           description: |
             MCP tool annotations as published (`readOnlyHint`,
-            `destructiveHint`, …), `null` when the server publishes none.
-            Forwarded raw; nothing is derived from them.
+            `destructiveHint`, `title`, …), `null` when the server publishes
+            none. Forwarded raw.
+        enabled:
+          type: boolean
+          description: The agent exposes this tool (it passes the organization ceiling and the entry's `tool_filter`).
+        org_blocked:
+          type: boolean
+          description: The organization ceiling (the catalog entry's `tool_filter`) hides this tool.
     ToolCapabilities:
       type: object
       description: |
@@ -6307,7 +6999,8 @@ components:
           type: string
           enum: [ok, auth_required, unavailable]
           description: |
-            `ok`: `items` is the server's list. `auth_required`: OAuth-gated
+            `ok`: `items` is the server's list (only the tools the agent
+            exposes, outside the editor view). `auth_required`: OAuth-gated
             server the caller is not connected to; `items` is empty.
             `unavailable`: the handshake or `tools/list` failed; `items` is
             empty and `error` carries the message.
@@ -6377,6 +7070,13 @@ components:
           items:
             type: object
             additionalProperties: true
+        page:
+          type: integer
+          description: Page returned (the one holding `message_id` when it was found).
+        message_found:
+          type: boolean
+          nullable: true
+          description: Whether a task of this conversation holds `message_id`; null without `message_id`.
     ConversationsBulkDeleteResult:
       type: object
       properties:
@@ -6460,6 +7160,9 @@ components:
                 send. A replay still counts against the rate limits like any
                 other call (it is checked before the key is looked up), and
                 one that is over the limit gets `429`, not the stored answer.
+                An LLM `429` (the agent's own model refused by a quota or a
+                provider rate limit) is not stored either: the key is freed,
+                and retrying it after `Retry-After` runs the message again.
 
                 Honoured only for a caller authenticated as a user. An org API
                 key with no user behind it resolves to a single shared
@@ -6477,10 +7180,12 @@ components:
               type: string
               description: |
                 BCP-47 code of the user's interface language (`fr`, `fr-FR`,
-                `pt-BR`), used as the default response language only when the
-                message itself does not make the language clear. Also accepted
-                per part; the message level wins. Falls back to the
-                `Accept-Language` header; an unrecognised code is ignored.
+                `pt-BR`), used as the fallback language of the generated
+                conversation title and session summary when the text itself
+                does not make the language clear. It does not steer the
+                agent's reply. Also accepted per part; the message level wins.
+                Falls back to the `Accept-Language` header; an unrecognised
+                code is ignored.
         parts:
           type: array
           items:
@@ -6501,6 +7206,33 @@ components:
           additionalProperties: true
         status:
           type: string
+    MessageSendQuotaError:
+      description: |
+        429 body of `messages/send` when the agent's LLM call was refused with a
+        429 by llm-gateway (quota or provider rate limit): the `Error` fields plus
+        the failed task.
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          properties:
+            details:
+              type: object
+              additionalProperties: true
+              properties:
+                retryAfter:
+                  type: number
+                  description: Seconds to wait before retrying.
+                code:
+                  type: string
+                  enum: [RPM_EXCEEDED, TPM_EXCEEDED, MONTHLY_TOKENS_EXCEEDED, MONTHLY_COST_EXCEEDED, RATE_LIMITED]
+                  description: Quota code, or `RATE_LIMITED` when every provider model was rate limited.
+                scope:
+                  type: string
+                  description: Quota scope that refused the call (e.g. user, agent, org). Absent for a provider rate limit.
+            task:
+              type: object
+              additionalProperties: true
+              description: The failed task, same shape as `MessageSendResponse.task` (`status.state` is `failed`). Its agent message is the gateway's refusal, quota figures (limit, remaining) included, unlike the generic `message`.
     MessageSendResponse:
       type: object
       properties:
@@ -6593,12 +7325,24 @@ components:
             $ref: '#/components/schemas/Task'
     TaskCancelResult:
       type: object
+      required: [id, status, canceled, abort_requested]
       properties:
+        discarded:
+          type: boolean
+          description: Whether the turn is out of the conversation (`discard` was requested).
         id:
           type: string
         status:
           type: string
+          description: Task state after the call (`canceled`, or the terminal state it already had).
+          enum: [canceled, completed, failed, rejected, blocked]
           example: canceled
+        canceled:
+          type: boolean
+          description: True only when this call moved the task to `canceled`.
+        abort_requested:
+          type: boolean
+          description: True when the runtime was asked to abort the execution processing the task (root task with a recorded correlation).
     TaskResolveInput:
       type: object
       required: [approved]
@@ -6690,18 +7434,57 @@ components:
           format: date-time
     ArtifactListResponse:
       type: object
-      description: Paginated list of artifacts (no `total` returned by this endpoint).
+      description: Paginated list of canvases. `total` and `has_more` are computed on the same query as the page.
       properties:
         artifacts:
           type: array
           items:
-            type: object
-            additionalProperties: true
-            description: Artifact record (see `ArtifactDetail`).
+            $ref: '#/components/schemas/ArtifactListItem'
         page:
           type: integer
         limit:
           type: integer
+        total:
+          type: integer
+          description: Number of canvases matching the filters, all pages included.
+        has_more:
+          type: boolean
+    ArtifactListItem:
+      type: object
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        artifact_type:
+          type: string
+          description: code, markdown, mermaid, svg, webpage or slides.
+        mime_type:
+          type: string
+        language:
+          type: string
+          nullable: true
+        filename:
+          type: string
+          nullable: true
+        current_version:
+          type: integer
+        total_versions:
+          type: integer
+          nullable: true
+        conversation_id:
+          type: string
+          nullable: true
+          description: Null once the conversation that produced the canvas was deleted.
+        agent_id:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
     ArtifactPatchInput:
       type: object
       description: |
@@ -6999,7 +7782,7 @@ components:
     # ----------------------------------------------------------------
     AgentApiKeyCreateInput:
       type: object
-      required: [name, slug, permissions]
+      required: [name, slug, permissions, expiresAt]
       properties:
         name:
           type: string
@@ -7016,13 +7799,16 @@ components:
           description: Permissions (will be prefixed with `agent-factory:` server-side).
         expiresAt:
           type: string
-          description: ISO timestamp.
+          description: ISO timestamp, in the future. Every key expires.
     AgentApiKeyRotateInput:
       type: object
       properties:
         expiresAt:
           type: string
-          description: New expiration ISO timestamp (optional).
+          description: >-
+            New expiration ISO timestamp, in the future. Without it, the key
+            keeps its expiration. Required to rotate a key that has already
+            expired (400 otherwise).
     # ----------------------------------------------------------------
     # Activity feed
     # ----------------------------------------------------------------
@@ -7121,7 +7907,7 @@ components:
         summary:
           type: object
           additionalProperties: true
-          description: Aggregated KPIs (users, engagement, quality, performance, cost, models, tools).
+          description: 'Aggregated KPIs (users, engagement, quality, performance, cost, models, tools). `tools` = {tool_calls, invalid_tool_names, <tool>: {calls}}; invalid_tool_names sums, over each name a model returned that is not a valid tool name, the completions that returned it (those names are left out of the per-tool list).'
         series:
           type: array
           items:
@@ -7320,6 +8106,12 @@ components:
               example: -32000
             message:
               type: string
+            data:
+              type: object
+              additionalProperties: true
+              description: |
+                Set when a routed endpoint failed: `code` (error code), and when
+                present `details` and the failed `task` (e.g. `tasks/send` 429).
         id:
           type: string
           nullable: true

@@ -60,6 +60,91 @@ For advanced customization, inject custom CSS:
 Custom CSS can break the UI if not carefully tested. Use browser dev tools to identify correct selectors.
 </Warning>
 
+## Console Domains
+
+When several organizations share one platform, each of them can have the console served on its own DNS, such as `ai.acme.com`. Linking that DNS to an organization gives its sign-in page the organization's look and SSO buttons, before anyone signs in.
+
+<Note>
+Only a platform **super admin** links console domains. An organization admin could otherwise claim the DNS of another organization and show its name or its SSO buttons there.
+</Note>
+
+### Linking a Domain
+
+1. Go to **Governe → Platform → Organizations**
+2. Open the actions menu of the organization and select **Console domains**
+3. Type the hostname, for example `ai.acme.com`, and click **Add**
+4. Turn on **Primary organization** for each domain whose sign-in page shows this organization's branding
+5. Click **Save**
+
+Enter a bare hostname: no `https://`, no path, no port and no `*` wildcard. Hostnames are stored in lowercase. The dialog refuses an invalid hostname before anything is sent. An entry saved before this check that is no hostname is flagged in the dialog and removed on save.
+
+To unlink a domain, remove it from the list and click **Save**. It stops being primary at the same time.
+
+### Primary Organization
+
+Several organizations can share a domain, for example the subsidiaries of a group on `ai.acme.com`. One of them at most is its **primary organization**, the one whose branding the sign-in page shows.
+
+Making a second organization primary on the same domain is refused with *"ai.acme.com already has another primary organization"*. Turn off **Primary organization** on the current one first.
+
+### What the Sign-in Page Shows
+
+The sign-in page reads its look and its SSO buttons from the domain it is opened on.
+
+| Domain | Look of the sign-in page | SSO buttons |
+|--------|--------------------------|-------------|
+| Linked, with a primary organization | Name, logo, favicon and colors of the primary organization ([Appearance](#appearance)) | Buttons of the organizations linked to the domain, and of the platform-level providers |
+| Linked, without a primary organization | The platform's default look | Buttons of the organizations linked to the domain, and of the platform-level providers |
+| Not linked to any organization | The platform's default look | Buttons of the organizations that have no console domain, and of the platform-level providers |
+
+Only the public part of the branding reaches the sign-in page: the platform name, the logos, the favicon and the colors. Custom CSS, fonts and legal pages apply once signed in.
+
+On a linked domain, the SSO providers of the linked organizations show a button even when they have email domains, which elsewhere make them reachable through email discovery only. **Hide on sign-in page** still hides them.
+
+Hiding an SSO button on other domains is a display choice, not an access control. [Email discovery](/products/ai-governance/identity-access#sso-buttons-per-console-domain) still picks the provider from the user's email domain, on every domain.
+
+### Once Signed In
+
+After sign-in, the console shows:
+
+- the **active organization's own look**, taken as a whole, when it sets a name, a logo, a favicon or a color of its own;
+- otherwise the **look of the domain's primary organization**, but only when the user has no active organization or when the active organization is linked to this domain;
+- otherwise the **platform's default look**. A member of an organization foreign to the domain never sees another organization's branding.
+
+<Accordion title="API configuration">
+Console domains are two fields of the organization, written by a super admin:
+
+```bash
+curl -X PATCH "https://api.prisme.ai/v2/orgs/{orgSlug}" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "domains": ["ai.acme.com", "ai.acme.fr"],
+    "primaryDomains": ["ai.acme.com"]
+  }'
+```
+
+| Field | Description |
+|-------|-------------|
+| `domains` | Hostnames the organization's console is served on |
+| `primaryDomains` | Subset of `domains` on which the organization is the primary organization |
+
+| Status | When |
+|--------|------|
+| `403` | The caller is not a super admin |
+| `400` | An entry is no hostname, or a primary domain is missing from `domains`. `details.value` names the entry |
+| `409` | A primary domain already has another primary organization. `details.value` names the domain |
+
+Removing a domain from `domains` also removes it from `primaryDomains`. Sending back the stored values unchanged is accepted from any admin, so a client that saves the whole organization is not refused.
+
+`GET /v2/login/providers` adds a `branding` object (`platformName`, `logo`, `favicon`, `colors`) when the requesting domain has a primary organization. The domain is read from the `Origin` header, or the `Referer` when there is none. `GET /v2/me` returns the `domains` of the active organization.
+</Accordion>
+
+<Accordion title="Technical details">
+- **Propagation:** the gateway keeps an in-memory index of console domains, updated on every organization change and reloaded every 10 minutes as a safety net
+- **Uniqueness:** a domain may be listed by several organizations, but is primary for one at most
+- **Not the SSO domains:** the `domains` of an SSO provider are email domains used for discovery, unrelated to console domains
+</Accordion>
+
 ## Legal Pages & App Modals
 
 Governe lets you configure legal content (Terms of Use, Privacy Policy) and per-app warning modals, all managed from the **Appearance → Legal & Warnings** tab.
@@ -103,15 +188,24 @@ Display a warning modal when users open a specific app (e.g., Chat). The modal r
 |---------|-------------|
 | **New session** | Modal is shown again on each new login |
 | **Content update** | Modal is re-shown to all users when the admin updates the content (version bump) |
-| **Acknowledged** | User clicks "I understand"; acknowledgement stored locally until next trigger |
+| **Acknowledged** | User clicks "I understand"; the modal closes once the acknowledgement is recorded in the [audit log](/products/ai-governance/audit), and stays closed until the next trigger. If it cannot be recorded, the modal stays open with an error and the user clicks again |
 
-Modals are app-specific: each app slug (e.g., `secure-chat`, `agent-factory`) can have its own independent warning content and version.
+Each app with a warning modal also gets an entry at the bottom of the sidebar, next to the Terms of Use and the Privacy Policy: **Chat conditions** for the Chat, **<App> notice** for any other app. Users click it to read the modal again at any time. Reading it this way only shows the content: it closes freely and asks for no new acknowledgement.
+
+Modals are app-specific: each app slug (e.g., `secure-chat`, `agent-factory`) can have its own independent warning content and version. A slug can contain letters, digits, `-` and `_`: any other character, typed or in an imported file, is replaced with `-`.
+
+To check who acknowledged a modal, open **Governe → Audit** and filter on the **Legal** category: each acknowledgement shows the user, the date, and in its details the app and the modal version acknowledged. The audit entry stores only the user's ID: the page shows the member's current name and email, and a deleted account appears by its ID.
+
+<Note>
+**Self-hosted, behind a WAF:** import the release's `swagger.waf.json` before deploying the console. A WAF that does not know the acknowledgement route refuses it, and users stay on the modal. To unblock them while the root cause is being fixed, set `DISABLE_APP_MODAL_AUDIT=true` on the console (`prismeai-console`) and restart it. The modal then closes on click and records nothing in the audit log. Set it back to `false` once the route works again.
+</Note>
 
 <Accordion title="Technical details">
 - **Storage:** Content is stored as HTML files in the `ai-governance-v2` workspace via the `v1/legal/:type` endpoint
 - **Branding metadata:** Version tracking is stored in `org.branding.appModals[appSlug].version`
-- **Client acknowledgement:** Stored in `localStorage` as `prisme:modal-seen:{orgSlug}:{appSlug}` with `{ version, sessionId }`
-- **Display logic:** The modal is mounted only when the current route matches `/apps/:appSlug` and a version exists for that app slug
+- **Client acknowledgement:** Stored in `localStorage` as `prisme:modal-seen:{orgSlug}:{appSlug}` with `{ version, sessionId }`, which decides when the modal shows again
+- **Audit record:** The click calls `POST /v2/orgs/{orgSlug}/app-modals/{appSlug}/acknowledgements`, with the version the user was shown. It emits an `organizations.audit` event (category `legal`, action `acknowledged`) only when that version is still the one configured; if an admin changed the modal in the meantime, nothing is recorded and the modal shows the new version right away, for the user to acknowledge. A server or network failure is retried once after 1 second. A platform administrator who is not a member of the organization is not recorded. With `DISABLE_APP_MODAL_AUDIT=true` on the console, no call is made
+- **Display logic:** The modal is mounted on every route of the app, including those outside `/apps/:appSlug` (Secure Chat serves `/`, `/c/…` and `/share/…`), when a version exists for that app slug
 </Accordion>
 
 ### Privacy Policy Link

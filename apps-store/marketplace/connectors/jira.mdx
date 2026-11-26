@@ -20,6 +20,7 @@ The Jira app provides read/write access to [Atlassian Jira](https://www.atlassia
 - **Per-user OAuth2, tenant client** (`oauth`): paste your own Atlassian OAuth client ID/secret in the connector config app. Each user signs in with their own account against your client (PKCE authorization-code, 3LO).
 - **API token, HTTP Basic** (`apiToken`): an Atlassian account email + API token + your `*.atlassian.net` site. A single shared service identity, no interactive sign-in.
 - **Direct access token** (`accessToken`): a caller-managed Atlassian access token, used as-is with no exchange.
+- **Per-user personal access token** (`personalAccessToken`, Data Center only): each user enters their own Jira Data Center personal access token through **Connect**. Jira validates the token before it replaces the user's stored token. Selecting it on a Cloud deployment fails with `personalAccessToken is supported only with deployment=dataCenter.`
 - **Per-user OAuth1 RSA-SHA1** (`oauth1`, Data Center only): a Jira Application Link signs each request with a shared consumer key and RSA private key, plus an access token that each user obtains from that Application Link. Use it on Data Center instances where OAuth2 is not available. Selecting it on a Cloud deployment fails with `oauth1 is supported only with deployment=dataCenter.`
 
 <CardGroup cols={3}>
@@ -30,7 +31,7 @@ The Jira app provides read/write access to [Atlassian Jira](https://www.atlassia
     List projects, components, versions and statuses; discover fields, issue types, priorities and create-screen metadata before writing.
   </Card>
   <Card title="Per-user Atlassian OAuth" icon="key">
-    Per-user 3LO OAuth (central or tenant client), an HTTP Basic API token, or a direct access token, resolved server-side.
+    Per-user 3LO OAuth (central or tenant client), per-user Data Center tokens, an HTTP Basic API token, or a direct access token, resolved server-side.
   </Card>
 </CardGroup>
 
@@ -111,6 +112,9 @@ offline_access
       <Note>
         **One Atlassian OAuth app can serve both Jira and Confluence.** A single Atlassian app (one Client ID/Secret) can have both the Jira platform REST API and the Confluence API enabled. Each connector requests **its own** Scopes, so Jira can stay on classic scopes while Confluence uses its required granular scopes on the very same app; point both connectors' config apps at the same Client ID/Secret and give each its own Scopes field.
       </Note>
+    </Step>
+    <Step title="Data Center: choose the central authentication mode">
+      For a Jira Data Center deployment, the maintainer view also offers a **Central authentication mode**: **OAuth2 (your own 3LO client)**, **Personal Access Token (per user)** or **OAuth1 RSA-SHA1 (per-user token)**. Enter the **Jira Data Center URL** and, for OAuth1, the **OAuth1 consumer key** and **RSA private key (PKCS#8 PEM)**, then click **Save central authentication**. User tokens are never stored in this central profile: each user enters their own personal access token or OAuth1 access token through **Connect**.
     </Step>
     <Step title="Tell workspaces to use the central client">
       Each consuming workspace selects auth mode **`oauthCentral`** in the connector configuration app (no client id/secret to enter on their side). Their users then just click **Connect**.
@@ -278,7 +282,11 @@ offline_access
     |-----------|----------|-------------|
     | `action` | Yes | `jql`. |
     | `body` | Yes | Search request `{ jql, maxResults (≤100), nextPageToken, fields: [..], expand }`. Always pass `fields` to limit the payload. |
+    | `body.fields` | No | Array of field ids: `summary`, `status`, `assignee`, `reporter`, `priority`, `issuetype`, `project`, `created`, `updated`, `description`, `labels`, `components`, `fixVersions`, `attachment`, `comment`, `subtasks`, `parent`, `duedate`, `resolution`, `issuelinks`, `worklog`, a custom field id `customfield_<number>`, `*all` or `*navigable`; prefix a field with `-` to exclude it. |
+    | `body.expand` | No | Comma-separated: `renderedFields`, `names`, `schema`, `transitions`, `operations`, `editmeta`, `changelog`, `versionedRepresentations`. |
     | `body.nextPageToken` | No | Cursor from a previous response to fetch the next page (the legacy `startAt` is not used here). |
+
+    There is no separate sort parameter: sort inside the JQL (`ORDER BY created DESC`).
 
     ### issues
 
@@ -310,7 +318,10 @@ offline_access
     | `action` | Yes | One of `get`, `create`, `update`, `delete`, `assign`, `getTransitions`, `doTransition`, `getComments`, `addComment`, `getEditMeta`. |
     | `issueIdOrKey` | For everything but create | Issue id or key, e.g. `DEV-123`. |
     | `body` | For create/update/assign/doTransition/addComment | Jira v3 JSON body. Create/update use `{ fields }` (or `{ update }`); assign `{ accountId }`; doTransition `{ transition: { id } }`; addComment `{ body: <ADF doc> }`. |
-    | `fields` | No | `fields` query param (comma-separated list, or `*all`) for `get`. |
+    | `fields` | No | For `get`: comma-separated field ids, the same as `body.fields` of `search` (for example `summary,status,assignee`); `*all` returns every field, `*navigable` the navigable ones, and `-<field>` excludes one (`*all,-comment`). Keep the list short to limit the payload. Jira silently ignores an unknown field id. |
+    | `expand` | No | Comma-separated. For `get`: `renderedFields` (rich text as HTML), `names` (field display names), `schema`, `transitions`, `editmeta`, `changelog` (history), `versionedRepresentations`, `operations`. For `getTransitions`: `transitions.fields`. For `getComments` / `addComment`: `renderedBody` (comment as HTML). Jira silently ignores any other value. |
+    | `orderBy` | No | For `getComments`: `created` (oldest first, the default) or `-created` (newest first). |
+    | `startAt` / `maxResults` | No | Pagination for `getComments`. |
     | `deleteSubtasks` | No | `delete` only: `"true"` to delete subtasks. |
 
     ### metadata
@@ -334,6 +345,16 @@ offline_access
 
     Resolve a custom field's technical id (`customfield_…`) with `metadata` `fields`, then confirm it is on the create screen for that project + issue type with `createmeta` → `createmetaFields` before passing it in `issues` create/update.
 
+    ### projects
+
+    | Parameter | Required | Description |
+    |-----------|----------|-------------|
+    | `action` | Yes | One of `list`, `get`, `components`, `versions`, `statuses`. |
+    | `projectIdOrKey` | For get/components/versions/statuses | Project id or key. |
+    | `query` / `startAt` / `maxResults` | No | `list` only: name or key filter, and pagination (at most 100 per page). |
+    | `orderBy` | No | `list` only: `category`, `issueCount`, `key`, `lastIssueUpdatedTime`, `name`, `owner`, `archivedDate` or `deletedDate`, optionally prefixed with `-` (descending) or `+` (ascending), for example `-lastIssueUpdatedTime`. |
+    | `expand` | No | Comma-separated. For `list`: `description`, `projectKeys`, `lead`, `issueTypes`, `url`, `insight` (issue count and last update). For `get`: `description`, `issueTypes`, `lead`, `projectKeys`, `issueTypeHierarchy`. For `versions`: `operations` only. |
+
     ### agile
 
     ```json
@@ -354,8 +375,10 @@ offline_access
     | `action` | Yes | One of `boards`, `getBoard`, `boardIssues`, `sprints`, `getSprint`, `sprintIssues`, `backlog`. |
     | `boardId` | For getBoard/boardIssues/sprints/backlog | Agile board id. |
     | `sprintId` | For getSprint/sprintIssues | Sprint id. |
-    | `state` | No | `sprints` only: `future`, `active` or `closed`. |
-    | `jql` / `fields` | No | Optional JQL filter and comma-separated field list (boardIssues, sprintIssues, backlog). |
+    | `type` | No | `boards` only: `scrum`, `kanban` or `simple`, comma-separated for several. |
+    | `state` | No | `sprints` only: `future`, `active` or `closed`, comma-separated for several (for example `active,future`). |
+    | `jql` | No | Optional JQL filter (boardIssues, sprintIssues, backlog). |
+    | `fields` | No | boardIssues, sprintIssues and backlog: comma-separated field ids, as for `issues` `get`, for example `summary`, `status`, `assignee`, `priority`, `issuetype`, `created`, `updated`, `labels`, `parent`, `duedate`, `customfield_<number>`, `*all`, `*navigable`. Jira silently ignores an unknown field id. |
 
     <Warning>
       The `agile` tool needs a fully-granular Jira Software OAuth app (see *Prerequisites* and the *Platform admin setup* accordion). With the default **classic** scopes, every `agile` action fails with an Atlassian "scope does not match" error.
@@ -380,8 +403,13 @@ offline_access
     | `query` | For search/assignable | Name or email fragment. |
     | `accountId` | For get | Atlassian `accountId`. |
     | `project` / `issueKey` | For assignable | Scope assignable users to a project or issue. |
+    | `expand` | No | For `get` / `myself`: `groups` (the user's groups) and `applicationRoles` (their product access), comma-separated. |
 
     Reference users by `accountId` (not username) in every issue body; `myself` returns the connected user's own `accountId`.
+
+    ### Query values Jira refuses
+
+    When Jira refuses a query value that the call sent (an unknown `orderBy` for `projects` `list` or `issues` `getComments`, a board `type` for `agile` `boards`, a sprint `state` for `agile` `sprints`), the error returned to the agent lists the values that action accepts, so the agent can correct its call instead of guessing again. Jira does not refuse an unknown `fields` or `expand` value: it ignores it and returns the result without that data, so an empty field usually means the field id is wrong. The listed values are those of Jira Cloud. On Data Center, the projects `list` action takes no `orderBy` and no `insight` expand.
   </Tab>
 
   <Tab title="Workspace builder (DSUL)">
@@ -406,9 +434,11 @@ offline_access
     | Auth mode | What you provide | Best for |
     |-----------|------------------|----------|
     | `oauthCentral` | Nothing; just click **Connect** | Workspaces on a platform where the admin set up the central Atlassian client |
-    | `oauth` | Your own Atlassian **Client ID + Secret** (callback URI `<api-url>/workspaces/slug:jira-next/webhooks/oauthCallback`) + **Scopes** | You manage your own Atlassian OAuth app |
+    | `oauth` | Your own Atlassian **Client ID + Secret** (callback URI shown in the config app: `<api-url>/workspaces/slug:<your-workspace>/webhooks/<app-instance>.oauthCallback`) + **Scopes** | You manage your own Atlassian OAuth app |
     | `apiToken` | Atlassian **account email** + **API token** + **site** (`yoursite.atlassian.net`) | A single shared service identity, no interactive sign-in |
     | `accessToken` | A pre-minted Atlassian **access token** | Short-lived / caller-managed tokens |
+    | `personalAccessToken` | Data Center only: the **Jira Data Center URL**; each user then enters their own **Personal Access Token** through **Connect** | Data Center instances where each user keeps their own Jira permissions |
+    | `oauth1` | Data Center only: the **Jira Data Center URL**, the **OAuth1 consumer key** and the **RSA private key (PKCS#8 PEM)** of a Jira Application Link; each user then enters their own access token through **Connect** | Data Center instances where OAuth2 is not available |
 
     <Note>
       Credentials are provisioned into the workspace's Secrets by the `onInstall` flow and resolved server-side. The agent allowlist (**Authorized agents**) gates which Agent Creator agents may call the MCP endpoint; see the *Agent builder* tab. The OAuth **Scopes** field is what the connector actually requests (default classic scopes; see *Prerequisites*); set a read-only list there to restrict writes.
@@ -608,6 +638,11 @@ With the read-only scopes, Atlassian itself refuses every create, update, transi
 **"Jira is not connected for this user"**: No per-user OAuth token. Open the configuration app (OAuth mode) and click **Connect**, or use the agent's connect flow.
 
 **"token refresh failed … must reconnect"**: The stored refresh token was revoked or expired (Atlassian invalidated it). The connection is dropped automatically; the user must reconnect from the config app.
+
+**"Jira connection was replaced while this token was being renewed. Retry — no reconnection needed."**: The user connected again while a request still held the previous token, and Atlassian refused that previous token. The newer connection is kept, so nothing needs fixing: retry the request, it runs on the new connection.
+
+
+**"Jira Data Center is not connected for this user"**: In `personalAccessToken` mode, the user has not stored a personal access token yet, or Jira refused the stored one. Click **Connect** and enter a valid **Personal Access Token**.
 
 **"OAuth is not configured"**: Neither a tenant Atlassian client nor the central platform client is available. Set the OAuth client ID/secret in the config app, or ask the platform maintainer to provision the central OAuth client.
 

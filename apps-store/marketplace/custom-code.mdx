@@ -210,35 +210,40 @@ JavaScript functions in Custom Code allow you to implement a wide range of data 
   </Accordion>
   
   <Accordion title="Available Libraries">
-    JavaScript functions have access to  built-in libraries whitelisted by your orgnization registry.
-    
-    These libraries help you accomplish common tasks without reinventing the wheel.
-    
+    By default, JavaScript functions can use:
+
+    - **Node.js built-in modules**: `http`, `https`, `url`, `util`, `zlib`, `dns`, `stream`, `buffer`, `crypto`. Other built-in modules, such as `fs`, `child_process`, `net` or `os`, cannot be imported.
+    - **Shared npm packages**, pre-installed for every workspace, such as `dayjs`, `node-fetch`, `papaparse`, `js-yaml`, `form-data` or `sharp`. See the [complete list](/self-hosting/entreprise/functions#environment-variables).
+    - **Any other npm package**, installed for your workspace when you save the function, unless your platform administrator restricts packages with `NODEJS_PACKAGES_WHITELIST_IMPORT` or `NODEJS_PACKAGES_BLACKLIST_IMPORT`.
+
+    These are defaults that each deployment can change. To see what your deployment allows, use the [`modules` instruction](#integration-with-prisme-ai-workflows).
+
     ```javascript
-    // Example using libraries
-    const _ = require('lodash');
-    const moment = require('moment');
-    const axios = require('axios');
-    
+    // Example using shared packages
+    const dayjs = require('dayjs');
+    const fetch = require('node-fetch');
+
     async function processData(data) {
       // Group data by date
-      const grouped = _.groupBy(data, item => 
-        moment(item.timestamp).format('YYYY-MM-DD')
-      );
-      
+      const grouped = data.reduce((groups, item) => {
+        const date = dayjs(item.timestamp).format('YYYY-MM-DD');
+        (groups[date] = groups[date] || []).push(item);
+        return groups;
+      }, {});
+
       // Enrich with external data
       for (const date in grouped) {
         try {
-          const response = await axios.get(`https://api.example.com/data/${date}`);
-          grouped[date].externalData = response.data;
+          const response = await fetch(`https://api.example.com/data/${date}`);
+          grouped[date].externalData = await response.json();
         } catch (error) {
           console.error(`Error fetching data for ${date}:`, error.message);
         }
       }
-      
+
       return grouped;
     }
-    
+
     // Export the function result
     return processData(data);
     ```
@@ -334,48 +339,33 @@ Python functions in Custom Code provide access to Python's rich ecosystem for da
   </Accordion>
   
   <Accordion title="Available Libraries">
-    Python functions have access to popular data science and utility libraries whitelisted by your DevSecOps Teams.
-    
-    These libraries enable sophisticated data analysis and machine learning within your workflows.
-    
+    By default, Python functions can import:
+
+    - **Third-party packages**: `numpy`, `pandas`, `tabulate`, `dateparser`, `urllib3`, `requests`, `docx`, `pptx`.
+    - **A subset of the standard library**, such as `json`, `csv`, `re`, `datetime`, `math`, `statistics`, `collections`, `hashlib`, `zipfile` or `urllib`. See the [complete list](/self-hosting/entreprise/functions#environment-variables). Modules such as `os`, `sys`, `subprocess`, `socket` or `pickle` cannot be imported.
+
+    Any other import fails. Your platform administrator can allow more packages with `PYTHON_PACKAGES_WHITELIST_IMPORT` and `PYTHON_PACKAGES_AUTO_INSTALL`, and more standard modules with `PYTHON_BUILTIN_MODULES`. To see what your deployment allows, use the [`modules` instruction](#integration-with-prisme-ai-workflows).
+
     ```python
     import pandas as pd
-    import numpy as np
-    from nltk.sentiment import SentimentIntensityAnalyzer
     import requests
-    
-    def analyze_sentiment(texts):
-        # Initialize sentiment analyzer
-        sia = SentimentIntensityAnalyzer()
-        
-        # Analyze each text
-        results = []
-        for text in texts:
-            sentiment = sia.polarity_scores(text)
-            results.append({
-                'text': text,
-                'sentiment': sentiment,
-                'classification': 'positive' if sentiment['compound'] > 0.05 
-                                  else 'negative' if sentiment['compound'] < -0.05 
-                                  else 'neutral'
-            })
-            
-        # Get overall statistics
-        df = pd.DataFrame(results)
-        stats = {
-            'positive_count': sum(df['classification'] == 'positive'),
-            'negative_count': sum(df['classification'] == 'negative'),
-            'neutral_count': sum(df['classification'] == 'neutral'),
-            'average_compound': np.mean(df['sentiment'].apply(lambda x: x['compound']))
-        }
-        
+
+    def summarize_orders(url):
+        # Fetch the orders from an external API
+        orders = requests.get(url, timeout=10).json()
+
+        # Compute statistics per customer
+        df = pd.DataFrame(orders)
+        stats = df.groupby('customer')['amount'].agg(['count', 'sum', 'mean'])
+
         return {
-            'detailed_results': results,
-            'statistics': stats
+            'customers': len(stats),
+            'total_amount': float(df['amount'].sum()),
+            'per_customer': stats.reset_index().to_dict(orient='records')
         }
-    
+
     # Execute the function
-    result = analyze_sentiment(texts)
+    result = summarize_orders(url)
     ```
   </Accordion>
 </AccordionGroup>
@@ -421,6 +411,32 @@ Custom Code is designed to integrate seamlessly with Prisme.ai automations:
     ```
     
     This example shows conditional logic based on the function's output.
+  </Step>
+  <Step title="Bounding a Python Run">
+    `run` takes an optional `timeout`, in milliseconds, to stop a Python run sooner than the platform limit, for a caller that gives up earlier:
+
+    ```yaml
+    - Custom Code.run:
+        language: python
+        code: '{{script}}'
+        timeout: 30000
+        output: result
+    ```
+
+    A run that reaches it returns a `TimeoutError`. The value is capped by the platform limit and must be at least 1000; Node.js runs ignore it.
+  </Step>
+  <Step title="Listing What Code Can Import">
+    `modules` returns what custom code may import directly on this deployment, per language. Each list is sorted, and `null` means that kind of module is not restricted:
+
+    ```yaml
+    - Custom Code.modules:
+        output: modules
+    # modules.python.builtin   → standard library modules, e.g. ["csv", "json", "re", …]
+    # modules.python.packages  → third-party packages, e.g. ["numpy", "pandas", …]
+    # modules.nodejs.builtin / modules.nodejs.packages / modules.nodejs.denied
+    ```
+
+    Use it to tell an agent or a user what a script can rely on, rather than a list written by hand that may differ from your deployment.
   </Step>
   <Step title="Error Handling">
     Implement robust error handling for Custom Code execution:
@@ -685,7 +701,7 @@ When using Custom Code, be aware of these considerations:
 
 - **Runtime Duration**: Functions have maximum execution times. Long-running operations should be designed with this in mind.
 
-- **Library Availability**: While many common libraries are available, some specialized packages may not be pre-installed. Check documentation for the current list.
+- **Library Availability**: Only the modules and packages allowed on your deployment can be imported. See [Available Libraries](#javascript-functions) for the defaults, and the [`modules` instruction](#integration-with-prisme-ai-workflows) for what your deployment allows.
 
 - **State Management**: Functions are stateless by default. Persistent state should be stored using platform services like Collection.
 

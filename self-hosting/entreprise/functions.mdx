@@ -54,10 +54,15 @@ Configure the Functions Microservice with the following environment variables:
   | `PYTHON_FUNCTIONS_RUN_TIMEOUT` | Python functions execution timeout in milliseconds | `20000`                 |
   | `PYTHON_API_URL`               | Python API URL                                     | `http://localhost:8000` |
   | `KERNEL_POOL_SIZE`               | Number of python processes (each thread can execute only 1 function at a time)                                     | 10 |
+  | `PYTHON_AUTOSTART`               | Whether the container also starts the Python API, next to Node, and checks it in its liveness probe. `false` runs JavaScript functions only. The Helm chart sets it to `false` in the `node` container and runs Python in its own `python` container. | `true` |
+  | `KERNEL_POOL_UNAVAILABLE_PERCENT` | Share of the Python kernels, in percent, that may stay starting for longer than `KERNEL_POOL_UNAVAILABLE_GRACE` before the Python API restarts (see [Health Checks](#health-checks)). `100` turns this check off. | `20` |
+  | `KERNEL_POOL_UNAVAILABLE_GRACE`  | Seconds a Python kernel may stay starting before the Python API restarts. When Node and Python share a container, also how long the Python API may stay unreachable before the liveness probe fails. The install of `PYTHON_PACKAGES_AUTO_INSTALL` does not count. | `60` |
   | `PYTHON_BUILTIN_MODULES`         | Comma-separated list of allowed Python stdlib modules for import. Dangerous modules like `subprocess`, `os`, `socket`, `ctypes` are excluded by default. See default list below. | See below |
   | `PYTHON_PACKAGES_AUTO_INSTALL`   | Comma-separated list of pip packages to install at startup (supports version notation like `pandas==2.0.0`). Packages listed here are automatically added to `PYTHON_PACKAGES_WHITELIST_IMPORT` so they remain importable.        |                                      |
   | `PYTHON_PACKAGES_DIR`            | Path to the custom python packages install directory        | data/functions-py/packages/ |
   | `PYTHON_PACKAGES_WHITELIST_IMPORT` | Comma-separated list of allowed third-party packages for import. Automatically extended with packages from `PYTHON_PACKAGES_AUTO_INSTALL`.              | numpy, pandas, tabulate, dateparser, urllib3, requests, pptx, docx                                     |
+  | `KERNEL_MEMORY_LIMIT_MB`         | Optional memory limit of each Python function, in MB. `0` means no per-function limit. | `0` |
+  | `KERNEL_BLAS_THREADS`            | Threads numpy may use in each Python process. More threads can speed up computations, but use more memory. | `4` |
 
   #### Default `PYTHON_BUILTIN_MODULES`
 
@@ -74,7 +79,7 @@ Configure the Functions Microservice with the following environment variables:
   | I/O & paths | `io`, `pathlib`, `tempfile`, `glob`, `fnmatch` |
   | Encoding & hashing | `base64`, `hashlib`, `hmac`, `binascii`, `struct`, `secrets` |
   | Compression & archives | `zlib`, `gzip`, `bz2`, `lzma`, `zipfile`, `tarfile` |
-  | Network (high-level only) | `urllib`, `http` |
+  | Network (high-level only) | `urllib`, `http`, `ssl` |
   | Logging & debugging | `logging`, `warnings`, `traceback`, `pprint` |
   | Misc | `uuid`, `contextlib`, `weakref`, `timeit`, `atexit` |
 
@@ -156,6 +161,39 @@ When deploying the Functions Microservice, consider the following resource recom
     - Consider network policies for security
   </Card>
 </CardGroup>
+
+## Python Memory Management
+
+Python functions run in a pool of Python processes (`KERNEL_POOL_SIZE`, 10 by default). On Kubernetes, they run in their own `python` container of the functions pod, with its own memory limit (`python.resources` in the `prismeai-functions` chart, see [Kubernetes resources](/self-hosting/kubernetes/resources#functions-sizing)).
+
+To keep this container from running out of memory and restarting, Python functions are kept below 90 % of its memory limit:
+
+- **A function needing more memory than what is left fails with `MemoryLimitExceeded`**, instead of making the container restart. The other functions, Python and JavaScript, keep running.
+- **When the container gets close to its limit all the same**, the Python functions using the most memory are stopped with `MemoryLimitExceeded`, and idle Python processes that kept memory from earlier runs are restarted, without failing any function.
+- **With `KERNEL_MEMORY_LIMIT_MB`**, each Python function is also limited on its own, even when the container has memory left. Use it to keep one workspace from taking the memory of the others.
+
+<Note>
+  - These protections make a restart of the `python` container very unlikely, but cannot rule it out when several functions fill memory very fast at the same moment. Even then, the JavaScript functions keep running, in their own container.
+  - Without a memory limit on the container, Python functions are not limited.
+  - A Python function can use the memory left below 90 % of the container limit, not all of it.
+</Note>
+
+## Health Checks
+
+With the Helm chart, each container of the functions pod has its own liveness probe on `GET /sys/healthcheck`:
+
+- **`node`** fails when the functions storage is unusable, with `FILESYSTEM` storage only (an S3 outage does not restart the pod). It does not check Python: a Python failure never restarts the JavaScript functions.
+- **`python`** fails when the Python API stops answering, or when more than `KERNEL_POOL_UNAVAILABLE_PERCENT` % of its kernels have been starting for longer than `KERNEL_POOL_UNAVAILABLE_GRACE`. Images before 27.9.2 get no probe on this container.
+
+The Python API does not wait for its probe: once its kernels stay unavailable, it stops them and exits, and Kubernetes restarts the `python` container. A failure that no restart can fix (a broken package, kernel users lacking permissions) therefore keeps the `python` container in `CrashLoopBackOff`, while the JavaScript functions keep running.
+
+When Node and Python share one container (`PYTHON_AUTOSTART` left to `true`, outside the Helm chart), the Python API first restarts alone. Only if its kernels stay unavailable after that does the liveness probe fail and restart the whole container, JavaScript functions included.
+
+<Note>
+  Each restart of the Python API loses the Python executions in progress or queued at that moment, callbacks included. Keep `KERNEL_POOL_UNAVAILABLE_GRACE` at 30 seconds or more, and above the time the whole pool takes to start (many kernels on little CPU): below that, kernels slow to start count as stuck, and Python restarts in a loop.
+</Note>
+
+The probes do not detect a package install that hangs, a kernel that stays busy, or a package that only fails once a function imports it.
 
 ## Microservice Testing
 
@@ -422,6 +460,20 @@ When deploying and using the Functions Microservice, keep these security conside
   4. Consider breaking complex operations into smaller, chainable functions
 </Accordion>
 
+<Accordion title="Functions Pod Restarts or CrashLoopBackOff">
+  **Possible causes:**
+
+  - `python` container: Python kernels that cannot start, because of a broken package in `PYTHON_PACKAGES_AUTO_INSTALL`, a `KERNEL_POOL_SIZE` above 23 (the image only creates 23 kernel users), or too little CPU for the pool
+  - `node` container: functions storage volume unusable (`FILESYSTEM` storage)
+
+  **Resolution steps:**
+
+  1. Find which container restarts: `kubectl describe pod <functions pod>` gives the restart count of each
+  2. For `python`, search its logs for `Kernel pool unavailable`, `still not ready after` and `died, restarting it`
+  3. Check the packages listed in `PYTHON_PACKAGES_AUTO_INSTALL` and the CPU allocated to the `python` container
+  4. See [Health Checks](#health-checks) for what each liveness probe checks
+</Accordion>
+
 <Accordion title="Memory-Related Errors">
   **Possible causes:**
 
@@ -435,4 +487,6 @@ When deploying and using the Functions Microservice, keep these security conside
   2. Reduce `FUNCTIONS_WORKERS_MAX_LRU` if overall memory usage is too high
   3. Optimize function code to use less memory
   4. Check for and fix memory leaks in function code
+
+  **Python functions failing with `MemoryLimitExceeded`:** the function asked for more memory than the container had left, or was among those holding the most memory when the container was almost full (see [Python Memory Management](#python-memory-management)). Process data in smaller chunks, run fewer memory-hungry functions at the same time, or raise the container memory limit. `KernelDied` means the Python process crashed on its own, most often because a native library (numpy, pandas) could not get memory.
 </Accordion>

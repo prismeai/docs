@@ -179,6 +179,8 @@ By default, the API gateway only accepts cross-origin requests from `CONSOLE_URL
 |---------|---------|-------------|
 | `CORS_ADDITIONAL_ALLOWED_ORIGINS`<br/>Helm: `prismeai-api-gateway.env` | - | Comma-separated list of extra origins accepted for CORS, in addition to `CONSOLE_URL` and workspace custom domains. Each entry must include the scheme (e.g. `https://www.example.com,https://app.partner.com`). Required when embedding the chat widget or calling the API from a third-party site. |
 
+A request from an opaque origin, such as `Origin: null` sent by a sandboxed iframe or a local file, only receives anonymous CORS access (`Access-Control-Allow-Origin: *`, without credentials), whatever the allowlist: the published public pages of a workspace run in such a sandbox and can call public webhooks, but never with the session of their visitor. Any website can make the same anonymous calls by running in a sandbox. Calls that relied on the visitor's cookies from a sandboxed iframe or a `file://` page are refused: send a token in the `Authorization` header, or serve the page from an allowed origin.
+
 ---
 
 ## Exposing several front-end domains
@@ -258,9 +260,191 @@ Adding a new front domain later is then a three-line change: add it to `global.c
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `UPLOADS_MAX_SIZE`<br/>Helm: `prismeai-api-gateway.env`, `prismeai-workspaces.env`, `prismeai-runtime.env` | `100000000` (100 MB) | Max user upload size in bytes. The chart sets this on all three services; lower it if you want to clamp uploads further. |
+| `UPLOADS_MAX_SIZE`<br/>Helm: `prismeai-api-gateway.env`, `prismeai-workspaces.env`, `prismeai-runtime.env` | `100000000` (100 MB) | Max user upload size in bytes. The chart sets this on all three services; lower it if you want to clamp uploads further. `prismeai-workspaces` sends each uploaded file to the object storage in a single request, which caps this value at 5 GiB with S3 and 5000 MiB with Azure Blob Storage. |
 | `UPLOADS_ALLOWED_MIMETYPES`<br/>Helm: `prismeai-workspaces.env` | - | Comma-separated MIME types accepted on upload. Recommended: `image/*,text/*,video/*,audio/*,application/*,font/*,message/rfc822`. |
 | `REQUEST_MAX_SIZE`<br/>Helm: `prismeai-functions.env`, `prismeai-api-gateway.env` | `1mb` | Max request body size accepted by the service. Raise `prismeai-functions` to `20mb` for code-heavy automation payloads. |
+| `UPLOADS_TMP_DIR`<br/>Helm: `prismeai-workspaces.env` | `prismeai-uploads` in the system temporary folder (`/tmp/prismeai-uploads`) | Folder where `prismeai-workspaces` writes uploaded files and imported workspace archives before storing or importing them, so that their size does not count in the service memory. See [Temporary disk for uploads and imports](#temporary-disk-for-uploads-and-imports). Introduced in v27.11.0. |
+| `ASSETS_MAX_SIZE`<br/>Helm: `prismeai-workspaces.env` | `20000000` (20 MB) | Max size in bytes of a [workspace asset](/products/ai-builder/assets), uploaded or imported. Larger imported assets are skipped. Introduced in v27.11.0. |
+| `ASSETS_ALLOWED_MIMETYPES`<br/>Helm: `prismeai-workspaces.env` | `text/*,application/javascript,application/json,application/xml,image/*,font/*` | Comma-separated MIME types accepted for workspace assets. Introduced in v27.11.0. |
+
+### File checks in the browser
+
+<Info>Introduced in v27.11.0.</Info>
+
+The browser checks each file against the [upload policies](/products/agent-factory/hooks#where-the-gate-runs) before sending it. Two parts of your deployment take part in it:
+
+- **AI Governance.** The browser loads the platform policies from AI Governance when an upload surface opens. When AI Governance fails or does not answer within 10 seconds, the browser keeps the policies it loaded less than 15 minutes earlier; past that, every upload is refused until AI Governance answers again, even when no policy is defined.
+- **Content Security Policy.** To read the metadata of a PDF file, the browser runs a worker the console serves at `/pdf.worker.min.js`. The console itself sends only a `frame-ancestors` directive. If your ingress, reverse proxy or WAF adds its own `Content-Security-Policy`, allow `'self'` in `worker-src`, or in the directive it falls back to (`child-src`, `script-src`, then `default-src`), and let `/pdf.worker.min.js` through any path allowlist. Otherwise, the PDF files targeted by a policy that reads their metadata are refused.
+
+### Temporary disk for uploads and imports
+
+<Info>Introduced in v27.11.0.</Info>
+
+`prismeai-workspaces` writes each uploaded file, each imported workspace archive, and each workspace archive nested in a bulk archive to `UPLOADS_TMP_DIR`, and removes it once the upload or the import ends. Its own files left behind by a crash or a restart are removed once they are an hour old, when the service starts and then every hour. Use a folder dedicated to `prismeai-workspaces`.
+
+From version 1.15.0, the `prismeai-core` chart mounts an `emptyDir` of 2 Gi on `UPLOADS_TMP_DIR`, writable with a read-only root filesystem. Change its size with `prismeai-workspaces.uploadsTmpDir.sizeLimit`, or set `prismeai-workspaces.uploadsTmpDir.enabled` to `false` to use the default folder in the container.
+
+- Size the folder for the concurrent uploads and imports you expect: each one needs up to `UPLOADS_MAX_SIZE` of disk, plus the size of its largest nested workspace archive for a bulk import, at most `IMPORT_NESTED_ARCHIVE_MAX_SIZE` (5 × `UPLOADS_MAX_SIZE` by default). A bulk archive holding a bigger workspace archive is refused.
+- The default folder, `/tmp/prismeai-uploads`, is writable by any user, including the arbitrary user id of an OpenShift pod. With a read-only root filesystem and without the chart's volume, mount a writable volume, such as an `emptyDir`, and set `UPLOADS_TMP_DIR` to its path.
+- When the folder cannot be written at all, the service logs a warning and keeps uploads and imports in memory. A writable folder that is too small makes large uploads and imports fail instead, or gets the pod evicted when it exceeds its ephemeral storage limit.
+
+### Serving workspace assets
+
+<Info>Introduced in v27.11.0.</Info>
+
+[Workspace assets](/products/ai-builder/assets) are served by the api-gateway through an `assets` endpoint that accepts requests without a session, so that `public` assets, including published public pages, open without signing in. The `prismeai-core` chart adds this endpoint to the `downloads` pipeline of the api-gateway configuration. If you maintain your own api-gateway configuration, add an `assets` endpoint for `GET /v2/workspaces/:workspaceId/assets/*` to a pipeline with optional authentication, proxied to `workspaces`, such as `downloads`, before the `workspaces` pipeline. Without it, a `public` asset requested without a session is refused.
+
+Uploads of assets go through a dedicated `assetUploads` pipeline (`POST /v2/workspaces/:workspaceId/assets`), placed before the `workspaces` pipeline, with a proxy timeout of 120 seconds. Without it, asset uploads go through the `workspaces` pipeline and its 20-second timeout, which a large publish can exceed. The Builder sends a publish in batches of at most 200 files or 40 MB: keep `UPLOADS_MAX_SIZE` at 40 MB or more.
+
+The `prismeai-core` chart includes the `assets` endpoint and the `assetUploads` pipeline from version 1.15.0.
+
+---
+
+## WebSocket connections and voice sessions
+
+Voice sessions with an agent run over a WebSocket that the runtime serves itself, with no dedicated pod. The client connects to `wss://<api host>/v2/workspaces/<workspace>/ws/<path>` and the api-gateway forwards the connection to the runtime. A workspace declares such an endpoint with a `when.ws` trigger: Agent Factory declares the voice one, `/v2/workspaces/slug:agent-factory/ws/v1/agents/<agent id>`.
+
+### Route the connections through the api-gateway
+
+The `prismeai-core` chart adds the route to the api-gateway ConfigMap. It is off by default: turn it on in your values when you upgrade the api-gateway to an image that serves WebSocket triggers.
+
+<Note>
+No released `prismeai-core` chart has the `workspaceWs` value yet. Until one does, add the endpoint to the gateway ConfigMap yourself, as shown below.
+</Note>
+
+```yaml
+prismeai-api-gateway:
+  config:
+    workspaceWs:
+      enabled: true
+```
+
+Do not turn it on with an older api-gateway image. That image cannot keep the WebSocket upgrades apart: once the route has received a request, the runtime would also take the upgrades of `/socket.io`, which carry the live updates of the platform. With the route off, only the voice sessions are unreachable.
+
+If you maintain the gateway ConfigMap yourself, add the endpoint, its pipeline, and the `pathFilter` of the `sockets` pipeline:
+
+```yaml
+endpoints:
+  workspaceWs:
+    path: '/v2/workspaces/:workspaceId/ws/*'
+
+pipelines:
+  - name: sockets
+    endpoints:
+      - socket.io
+    policies:
+      - authentication: {}
+      - proxy:
+          service: events
+          websockets: true
+          pathFilter: '/socket.io'
+
+  - name: workspaceWs
+    endpoints:
+      - workspaceWs
+    policies:
+      - authentication:
+          optional: true
+      - proxy:
+          service: runtime
+          websockets: true
+          pathFilter: '/v2/workspaces/:workspaceId/ws/'
+```
+
+Without the route, the connection closes before it opens (code `1006` in a browser) and nothing reaches the runtime logs.
+
+### Keep the connections open
+
+A voice session lasts up to 30 minutes. The runtime pings the client every 10 seconds (`WS_PING_INTERVAL_MS`), so that the idle timeouts on the way do not close it. Once the connection is open, the api-gateway sets no idle timeout of its own on it: only the proxies in front of the platform do. Keep the idle timeout of every proxy in front of the platform (ingress, load balancer) at 60 seconds or more. If one closes idle connections sooner, lower `WS_PING_INTERVAL_MS` under its timeout.
+
+The runtime connects to the speech providers itself, through `HTTP_PROXY` / `HTTPS_PROXY` when they are set, as for the `fetch` instruction. See [Network policies](/self-hosting/kubernetes/network-policies) for the endpoints to allow.
+
+### Authenticate the connections
+
+A client authenticates with its access token, in the `Authorization` header or in the WebSocket sub-protocol, as the mobile apps do. A browser page of the platform can also rely on the session cookie. The api-gateway accepts the cookie only from the origins its CORS rule accepts: `CONSOLE_URL`, the workspace custom domains and `CORS_ADDITIONAL_ALLOWED_ORIGINS` (see [CORS](#cors)). A third-party site that opens a voice session must be in that list, or pass a token. The token never goes in the query string.
+
+### Size and protect the runtime
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `WS_MAX_CONNECTIONS`<br/>Helm: `prismeai-runtime.env` | `200` | Open WebSocket connections on each runtime replica. Past it, a new connection is accepted, told why in an `error` event, and closed with `1013` (Try Again Later): a browser never sees the HTTP status of a refused upgrade. Add runtime replicas rather than raising it far: the voice sessions share the replica with the automations. |
+| `WS_MAX_CONNECTIONS_PER_WORKSPACE`<br/>Helm: `prismeai-runtime.env` | Half of `WS_MAX_CONNECTIONS` | Open connections one workspace may hold on a runtime replica. Any workspace may declare a WebSocket trigger, so none can take the connections of the others. All the voice sessions go through Agent Factory: this is also their cap per replica. |
+| `WS_DISABLED_MODULES`<br/>Helm: `prismeai-runtime.env` | - | Emergency switch. `voice` turns every new voice session away with `1013`, whatever the workspaces declare. |
+| `VOICE_MAX_SESSION_MS`<br/>Helm: `prismeai-runtime.env` | `1800000` (30 min) | Maximum duration of a voice session. |
+| `VOICE_IDLE_MS`<br/>Helm: `prismeai-runtime.env` | `120000` (2 min) | A session where the user has not spoken for this long, with no answer playing, is closed. An open microphone streams silence, which the transcription provider bills all the same. |
+| `VOICE_DRAIN_MS`<br/>Helm: `prismeai-runtime.env` | `20000` | When a runtime pod stops, the voice turns still running have this long to finish, so that their answers are stored. Keep it under the termination grace period of the pod (the chart sets none, so 30 seconds, the Kubernetes default). |
+
+### Configure the speech providers
+
+Voice sessions only work with Azure for now. In the LLM Gateway workspace configuration:
+
+- **Live transcription** needs a transcription model deployed on an Azure OpenAI resource declared in `providers.azure_openai.resources`, with realtime transcription (`/openai/v1/realtime?intent=transcription`). A model on another provider refuses the session with `UNSUPPORTED_PROVIDER`; a deployment without realtime transcription fails when the session opens.
+- **Speech synthesis** goes to Azure AI Speech on the same resource (an AI Services resource), with the same key.
+
+```yaml
+# LLM Gateway workspace, index.yml > config.value
+providers:
+  azure_openai:
+    resources:
+      - resource: my-ai-services        # <resource>.openai.azure.com and <resource>.cognitiveservices.azure.com
+        api_key: '{{secret.azure_key}}'
+        deployments: [my-transcribe]     # deployment names serving realtime transcription
+model_aliases:
+  my-transcribe-model: my-transcribe     # catalog id -> deployment, when they differ
+voice:
+  stt_model: my-transcribe-model         # transcription model of voice sessions
+  tts_voice: en-US-AvaNeural             # Azure voice (default fr-FR-DeniseNeural)
+  # tts_region: westeurope               # use the regional speech endpoint instead of the resource's own
+  turn_detection:
+    silence_duration_ms: 500             # silence that ends a turn, 200 to 2000
+  noise_reduction: none                  # none (default), near_field or far_field
+  filler:
+    enabled: true                        # short expressions while the agent works
+```
+
+| Key under `voice` | Default | Description |
+|-----|---------|-------------|
+| `stt_model` | `az-gpt-transcribe` | Catalog id of the transcription model. Set it: the default may not exist on your platform. An organization's default transcription model (AI Governance) replaces it. |
+| `tts_voice` | `fr-FR-DeniseNeural` | Azure voice of the answers. |
+| `tts_region` | - | Sends synthesis to `<region>.tts.speech.microsoft.com` instead of `<resource>.cognitiveservices.azure.com`. |
+| `turn_detection.silence_duration_ms` | `500` | Silence, in milliseconds, that ends the user's turn (200 to 2000). |
+| `noise_reduction` | `none` | Noise reduction of the transcription provider. `near_field` can clip the start of words caught by a distant microphone; browsers and phones already reduce noise. |
+| `filler.enabled`, `filler.phrases.<language>.start` / `.waiting` | on, built-in phrases | Short expressions said while the agent works. |
+
+Each user may also ask for a speech rate when opening a session (`rate`, 0.5 to 2), and an organization can turn voice off in AI Governance (**Allow voice conversations**).
+
+| Session refused with | Cause |
+|-----|-----|
+| `UNSUPPORTED_PROVIDER` | The transcription model is not deployed on a declared Azure OpenAI resource. |
+| `VOICE_DISABLED` | The organization turned voice off. |
+| `FORBIDDEN` | No signed-in user, or no **Use Audio Transcriptions** permission. |
+| `QUOTA_EXCEEDED` | A voice quota of the user is reached (see below). |
+
+### Voice quotas
+
+The LLM Gateway, not the runtime, sets the quotas of each user, whatever their organization. They live in its workspace configuration, under `config.value.voice.quotas.per_user`:
+
+```yaml
+# workspaces/llm-gateway/index.yml
+config:
+  value:
+    voice:
+      quotas:
+        per_user:
+          sessions_per_hour: 20
+          minutes_per_day: 120
+          session_minutes: 30
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `sessions_per_hour` | `20` | Voice sessions a user may open per hour. |
+| `minutes_per_day` | `120` | Voice session time a user may spend per 24 hours. A session counts the time it stays open, whether the user speaks or not. |
+| `session_minutes` | `30` | Time one session reserves when it opens. Keep it equal to `VOICE_MAX_SESSION_MS`. |
+
+A missing or `0` value falls back to its default. Both windows start with the first use and are fixed, not sliding. When a session opens, it reserves the rest of the daily time, up to `session_minutes`. The runtime closes the session once that reservation is used, and gives back what the session did not use when it ends. A session refused for its quota closes with `QUOTA_EXCEEDED`, and the message tells the user when to try again.
+
+To deploy the keys, edit `index.yml` and run a platform pull, or change them live with `PATCH /v2/workspaces/{workspaceId}/config`, as described in **Deploying them** under **Requiring identity headers** in [Model governance](/products/ai-governance/model-governance) (a pull does not rewrite the configuration when `index` is excluded). That endpoint replaces the whole `value` object: send the complete configuration, providers included, or you wipe the gateway's configuration.
 
 ---
 
@@ -318,7 +502,7 @@ The settings below are the most often tuned; see [Crawler & SearchEngine Microse
 | `REQUEST_QUEUES_POLLING_SIZE`<br/>Helm: `prismeai-crawler.env` | `1` | Concurrent requests per pod. `8` for typical document mix. |
 | `REQUEST_QUEUES_POLLING_INTERVAL`<br/>Helm: `prismeai-crawler.env` | `2` s | Queue poll frequency. |
 | `DEFAULT_ENGINE_WEBPAGES_LIMIT`<br/>Helm: `prismeai-crawler.env` | `30000` | Max pages indexed per search engine before crawling stops. |
-| `CRAWLER_RELIABILITY_MODE`<br/>Helm: `prismeai-crawler.env`, `prismeai-searchengine.env` | `legacy` | Choose `legacy`, `durable-webhooks` (durable, at-least-once webhooks), or `full` (also adds atomic crawl admission and idle shutdown). Set the same value on both services. In `full`, `/index` may return `503` under backpressure. See [Reliability mode](/self-hosting/entreprise/crawler-searchengine#reliability-mode). |
+| `CRAWLER_RELIABILITY_MODE`<br/>Helm: `prismeai-crawler.env`, `prismeai-searchengine.env` | `full` | Choose `legacy`, `durable-webhooks` (durable, at-least-once webhooks), or `full` (also adds atomic crawl admission and idle shutdown). Set the same value on both services. In `full`, `/index` may return `503` under backpressure. See [Reliability mode](/self-hosting/entreprise/crawler-searchengine#reliability-mode). |
 
 <Note>
   The crawler pair requires Redis to use `maxmemory-policy=noeviction`. The searchengine checks it at startup in every mode; the crawler also checks it in `durable-webhooks` and `full`. See [Redis configuration](/self-hosting/databases/redis#maxmemory-policy-per-instance).
@@ -356,6 +540,8 @@ Override by editing the ConfigMap directly. These are platform-level guardrails;
 ### Automations (`prismeai-runtime` env vars)
 
 `RATE_LIMIT_*` env vars on the runtime protect the automation engine. **Unlike the gateway, these do not break execution**: automations that exceed the threshold are deliberately **slowed down** rather than failed. The intent is fair-share execution under load, not to reject work. See [API Reference: Rate Limits](/api-reference/rate-limits#configuration-options) for the full list and per-workspace overrides.
+
+This throttling is separate from the [`rateLimit`](/products/ai-builder/automations#ratelimit) instruction, which a workspace declares in its own automations: by default, a call over a `rateLimit` stops the automation with a `TooManyRequests` error. Its counters are stored in the Redis set by `RATE_LIMITS_STORAGE_HOST` on the runtime, or in the contexts Redis when it is unset.
 
 ---
 
@@ -519,14 +705,14 @@ global:
     # Comma-separated. Chart defaults already include cluster-internal services;
     # APPEND every external host that must skip the proxy (managed DBs,
     # internal LLM endpoint, OIDC IdP, …).
-    noProxy: "localhost,127.0.0.1,.cluster.local,mongo.corp.example.com,oidc.corp.example.com"
+    noProxy: "localhost,127.0.0.1,.cluster.local,.svc,mongo.corp.example.com,oidc.corp.example.com"
 ```
 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `global.proxy.httpProxy` | `""` | HTTP proxy URL (`http://host:port`, optionally `http://user:pass@host:port`). Sets `HTTP_PROXY` + `http_proxy`. |
 | `global.proxy.httpsProxy` | `""` | HTTPS proxy URL, almost always the same value as `httpProxy` since a single forward proxy handles both. Sets `HTTPS_PROXY` + `https_proxy`. |
-| `global.proxy.noProxy` | `"localhost,127.0.0.1,.cluster.local"` | Comma-separated host/CIDR list that bypasses the proxy. Keep the cluster defaults and append your own. |
+| `global.proxy.noProxy` | `"localhost,127.0.0.1,.cluster.local,.svc"` | Comma-separated host/CIDR list that bypasses the proxy. Keep the cluster defaults and append your own. |
 
 <Warning>
   `HTTP_PROXY` only affects HTTP/HTTPS clients. **Binary-protocol stores (MongoDB, PostgreSQL, Redis) bypass it natively**; no need to add them to `noProxy`. But the chart also talks HTTP to several externally-reachable services that the proxy *will* try to intercept; if they're directly reachable from the cluster, add them to `noProxy` explicitly:
