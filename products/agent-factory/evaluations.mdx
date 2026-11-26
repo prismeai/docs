@@ -123,6 +123,32 @@ Compare how different models perform:
 2. Select a different model from the dropdown
 3. Compare results to previous runs
 
+### Long runs and automatic resume
+
+A run evaluates its test cases in successive batches, so it reaches the end whatever its size (a run covers at most 500 test cases). In **Current Run**, the progress keeps increasing until every test case has a result.
+
+If a run stops making progress, for example because the platform interrupted it, the run resumes automatically:
+
+- A scheduled check runs every 2 minutes and resumes any run that has shown no activity for 3 minutes. Expect the progress to move again within about 5 minutes.
+- The run resumes at the first test case without a result. Results already stored are kept and are not evaluated again.
+- The run keeps the list of test cases it started with. Test cases you add, disable, or delete after the start do not change it and apply to your next run. A run started on a single test case resumes on that test case only.
+
+Each multi-turn test case runs in its own conversation, so its turns never mix with the turns of another test case or of a retried attempt.
+
+If 5 resumes in a row store no new result, the run stops with the status `failed` and the reason `Run stopped after 5 resume attempts without any new result`. The reason is stored in the run's `error` field, which the API returns when you fetch the run. A resume that stores at least one new result resets this count, so a long run that stalls from time to time is not failed. To investigate a failed run, run the first test case without a result on its own, as described in [Run Single Test](#run-single-test).
+
+#### Batch settings for self-hosted platforms
+
+On a self-hosted platform, platform administrators can tune how runs are split. In Builder, open the **Agent Evaluations** workspace settings and edit the keys under `batch`:
+
+| Key | Default | Effect |
+|-----|---------|--------|
+| `chunk_size` | `10` | Maximum number of test cases one execution evaluates before handing over to the next execution. |
+| `hop_budget_ms` | `600000` (10 minutes) | Maximum time one execution spends before handing over. |
+| `max_chain_depth` | `12` | Number of hand-overs after which a single execution evaluates all remaining test cases. Keep it about 15 below the runtime's [`MAXIMUM_SUCCESSIVE_CALLS`](/self-hosting/kubernetes/environment-variables#runtime-service). |
+
+If a test case still reaches the runtime's nested-call limit, the run lowers its own depth limit and resumes automatically.
+
 ## Understanding Results
 
 After a run completes, you'll see:
@@ -143,6 +169,48 @@ For each test case:
 | **Score** | How well it matched expectations (0-100) |
 | **Actual Output** | What the agent actually said |
 | **Feedback** | Explanation of scoring |
+
+### Errored cases
+
+An errored case is a test case that the evaluation could not measure, because the call to your agent or to the judge model failed. A failed case means the judge scored your agent's answer and found it below expectations. An errored case means no judgment was produced, so it says nothing about your agent's quality.
+
+An errored case behaves as follows:
+
+- It has no score. It is excluded from the run score and from regression detection, so an outage or a quota limit never lowers your score.
+- It is counted under **Errored** in the run summary, separately from **Passed** and **Failed**. The **Errored** count appears only when at least one case errored.
+- It is never stored as passed, including a multi-turn case: the conversation stops at the first turn that fails.
+- Its actual output is empty. When the agent call fails, the judge is not called.
+- Its feedback starts with the failure kind, followed by the error message, for example `AGENT_RATE_LIMITED: ...`.
+
+In the per-test results, an errored case shows the same icon and a `0%` score badge as a failed case. Read the feedback to tell them apart.
+
+The failure kind names the cause and tells you whether to act:
+
+| Failure kind | Meaning | What to do |
+|---|---|---|
+| `AGENT_RATE_LIMITED` | Your agent's model hit its requests-per-minute or tokens-per-minute limit, and the case was still throttled after the automatic replays. | Run the case again once the limit resets. If large runs keep hitting it, ask your organization administrator to review the model's rate limits. |
+| `AGENT_UNAVAILABLE` | Agent Factory or the LLM gateway answered HTTP `502`, `503`, or `504` (a temporary outage) and was still unavailable after the automatic replays. | Run the case again later. |
+| `AGENT_QUOTA_EXHAUSTED` | Your agent's monthly token or cost quota is spent (`MONTHLY_TOKENS_EXCEEDED` or `MONTHLY_COST_EXCEEDED`). The case is not replayed. | Ask your organization administrator to raise the quota, or wait for the quota to reset next month. |
+| `AGENT_ERROR` | Any other failed agent call: an HTTP error, a failed agent task, or the platform's nested-call limit. | Read the error message in the feedback, then send the same input in the Playground to reproduce and fix the problem. |
+| `JUDGE_RATE_LIMITED` | Your agent answered, but the judge model was still throttled after the automatic replays. | Run the case again later. |
+| `JUDGE_UNAVAILABLE` | Your agent answered, but the judge model answered HTTP `408`, `502`, or `504` (a timeout or a temporary outage) after the automatic replays. | Run the case again later. |
+| `JUDGE_QUOTA_EXHAUSTED` | The monthly token or cost quota of the judge model is spent. The case is not replayed. | Select a different judge model for the run, or ask your organization administrator to raise the quota. |
+| `JUDGE_CALL_DEPTH` | The judge call reached the platform's nested-call limit. The run first leaves the case aside and resumes it automatically; the case is stored as errored only if it fails again. | If it persists, ask your platform administrator to review the nested-call limit for this agent. |
+| `JUDGE_AUTH` | The evaluation could not authenticate with the LLM gateway (HTTP `401` or `403`). If the message names `AGENT_FACTORY_API_KEY`, the organization API key used for scheduled and resumed runs is not configured. | Ask your platform administrator to configure the API key. |
+| `JUDGE_ERROR` | Any other failure of the judge call. | Read the error message in the feedback, then run the case again. |
+| `JUDGE_UNPARSEABLE` | The judge model answered, but its answer contained no usable judgment. | Run the case again. If it recurs, select a different judge model. |
+| `EXECUTION_ERROR` | The case could not run at all, for example because the test case was deleted during the run. | Check that the test case still exists, then run it again. |
+
+#### Automatic replays
+
+Before a case is stored as errored, temporary failures are replayed automatically:
+
+- **Agent rate limit or outage** (`AGENT_RATE_LIMITED`, `AGENT_UNAVAILABLE`): the whole case is replayed after the delay the LLM gateway asks for, or 5 seconds when the gateway gives none, with each wait capped at 60 seconds. The run replays the case up to 3 times by default (the `config.queue.max_retries` setting of the evaluation service), then stores it as errored. Replays are not counted in the results.
+- **Multi-turn case**: a replay restarts from the first turn in a new conversation, so the turns that had already answered run again and their agent and judge calls are billed again.
+- **Judge rate limit or outage** (`JUDGE_RATE_LIMITED`, `JUDGE_UNAVAILABLE`): only the judge call is replayed, with the answer your agent already gave, so your agent is not called again. The same replay limit applies, within 60 seconds of total waiting per judgment.
+- **Monthly quota exhausted** (`AGENT_QUOTA_EXHAUSTED`, `JUDGE_QUOTA_EXHAUSTED`): never replayed, because a monthly quota does not reset before the next month.
+
+Other failure kinds are not replayed.
 
 ### Regression Detection
 
@@ -177,6 +245,69 @@ Export evaluation data for reporting:
 1. Select a run
 2. Click Export
 3. Download as JSON or CSV
+
+## Runs without a user
+
+An evaluation run started from the **Evaluate** page or the API executes as the user who started it: calls to the agent and to the judge model authenticate as that user, and quota and cost are charged to that user's organization. Two background jobs start or resume runs that have no user:
+
+- The stalled-run job checks every 2 minutes for runs that are still running but have stored nothing for more than 3 minutes (and for less than 24 hours). It resumes each of them from the first case that has no result.
+- The nightly evaluation batch runs the test cases of every agent that has some. It ships disabled.
+
+These runs authenticate to Agent Factory and to the LLM Gateway with an organization API key stored in the `AGENT_FACTORY_API_KEY` secret of the **Agent Evaluations** workspace. This section is for platform administrators, including operators of self-hosted deployments. Configure the key on every environment where agents are evaluated: without it, a stalled run is failed instead of resumed.
+
+### Configure the organization API key
+
+Before you begin, make sure that you have:
+
+- The `orgs:apikeys:create` permission in the organization that owns the evaluated agents.
+- Access to the secrets of the **Agent Evaluations** workspace in Builder. By default, only workspace owners can manage secrets.
+
+To create the key and store it:
+
+1. In Governance, start [creating an API key](/products/ai-governance/identity-access#creating-an-api-key) in the organization that owns the evaluated agents.
+2. In the permission tree, grant `agent-factory:agents:read` and `llm-gateway:models:chat-completions`. Sending a message to an agent is authorized as a read of that agent, so the key needs no write permission.
+3. Set the [scopes](/products/ai-governance/identity-access#scopes) `agent-factory:agents:*` and `llm-gateway:models:*`. To restrict the key further, list the ids of the evaluated agents and of the models they and the judge use instead of the wildcards.
+4. Create the key and copy its value. The value starts with `iak_` and is displayed only once.
+5. In Builder, open the **Agent Evaluations** workspace, then open **Settings** and select **Secrets**.
+6. In the [Additional Secrets form](/products/ai-builder/module-secrets#additional-secrets-form), enter `AGENT_FACTORY_API_KEY` in **New key** and the key value in **New value**, then select **+**.
+7. Select **Save Secrets**.
+
+For self-hosted deployments that inject workspace secrets from [environment variables](/products/ai-builder/workspaces#environment-variables), you can set `WORKSPACE_SECRET_agent-evaluations_AGENT_FACTORY_API_KEY` instead. A secret saved in the workspace takes precedence over the environment variable.
+
+When you [rotate the key](/products/ai-governance/identity-access#rotating-keys), the previous value stops working immediately: save the new value in `AGENT_FACTORY_API_KEY` right away.
+
+### Verify runs without a user
+
+Saving the secret does not start a run. Check the result the next time the stalled-run job resumes a run:
+
+1. In Builder, open the [Activity](/products/ai-builder/activity) feed of the **Agent Evaluations** workspace.
+2. Search for `EVAL_AUTH_NOT_CONFIGURED`. No `error` event with this code after the time you saved the secret means that the jobs found a usable key.
+3. On the **Evaluate** page of an agent whose run was resumed, open **Run History**. The resumed run finishes, and its cases have results instead of `AGENT_ERROR` or `JUDGE_AUTH` errors.
+
+### Limits of the organization API key
+
+The key changes the identity that the agent, the judge, and the agent's tools see. Plan for these limits:
+
+- **One organization**: Agent Factory grants the key only the agents of the key's organization. A run without a user on an agent of another organization fails with `403 Access denied`, stored as `AGENT_ERROR` on each case.
+- **Nightly batch across organizations**: the nightly batch evaluates every agent that has test cases, whatever its organization. Before you enable it, restrict it to the agents of the key's organization. Otherwise the agents of every other organization fail with `403` each night.
+- **Identity change on resume**: a run started by a user and resumed by the stalled-run job changes identity during the run. Cases run before the stall used the user's identity, and cases run after it use the key. Quota and cost of the resumed cases are charged to the key's organization. If the user's organization is not the key's organization, the resumed cases fail with `403` (`AGENT_ERROR`).
+- **Tools**: the capabilities and tools that the agent calls receive the key's scopes, not a user session. A tool that requires a user session may fail in a run without a user.
+
+### Troubleshoot runs without a user
+
+#### `EVAL_AUTH_NOT_CONFIGURED`
+
+- **Symptom**: the Activity feed of the **Agent Evaluations** workspace shows an `error` event `EVAL_AUTH_NOT_CONFIGURED`. A run has the status `failed`, with an error that starts with `EVAL_AUTH_NOT_CONFIGURED:`.
+- **Cause**: the `AGENT_FACTORY_API_KEY` secret is missing, or its value is not an organization API key (it does not start with `iak_`). The jobs launch no case that would fail: the stalled-run job fails each run that still has cases to run, without writing any result, and the nightly batch stops before it creates any batch, run, or result.
+- **Fix (platform administrator)**: [configure the organization API key](#configure-the-organization-api-key). A failed run is not resumed: start the evaluation again from the **Evaluate** page.
+- **Verify**: [check that no new `EVAL_AUTH_NOT_CONFIGURED` event appears](#verify-runs-without-a-user).
+
+#### Cases fail with `AGENT_ERROR` or `JUDGE_AUTH` in a resumed run
+
+- **Symptom**: in a run resumed without a user, cases fail with `AGENT_ERROR` (agent call) or `JUDGE_AUTH` (judge call).
+- **Cause**: if the error message names the `AGENT_FACTORY_API_KEY` secret, the secret was removed while the run was in progress. A `401` without this message means that the platform refused the key, for example because it expired or was rotated without updating the secret. A `403` means that the agent, or the user who started the run, belongs to another organization than the key (see [Limits of the organization API key](#limits-of-the-organization-api-key)).
+- **Fix (platform administrator)**: save a valid key in `AGENT_FACTORY_API_KEY`, or rotate the key and save the new value. Then run the evaluation again from the **Evaluate** page.
+- **Verify**: [check the next resumed run](#verify-runs-without-a-user).
 
 ## Best Practices
 
