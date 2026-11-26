@@ -542,9 +542,10 @@ paths:
         MP3 data URL a browser plays as is (the listen buttons of AI
         Governance). `voice` must match a voice of the catalog: only the
         catalog's ids reach the provider. Platform administrators hear any
-        voice of the catalog; other callers, the voices their organization may
-        use (visible to it and in its allowed models) and that their role and
-        API key grant.
+        voice of the catalog; other callers, the voices their organization
+        offers (`settings.llm.voices.allowed`, every one when it lists none) of
+        the models it may use (visible to it and in its allowed models) and
+        that their role and API key grant.
 
         Rate limited per user (`config.voice.quotas.per_user.previews_per_hour`,
         30 by default). The characters and their cost
@@ -594,6 +595,120 @@ paths:
           description: '`RATE_LIMITED`: too many previews in the hour.'
         '502':
           description: '`PROVIDER_ERROR` or `PROVIDER_NOT_CONFIGURED`: the provider did not answer with audio.'
+  /v1/voice/preference:
+    parameters:
+      - name: language
+        in: query
+        required: false
+        description: Language of the session (ISO 639-1 or a language tag) that `active`, `default` and `voices` are given for; every language when absent.
+        schema:
+          type: string
+          maxLength: 16
+          example: fr
+    get:
+      tags: [Audio]
+      operationId: getVoicePreference
+      summary: Read the voice the signed-in member chose, and the voices offered
+      description: |
+        The voice the member chose for voice sessions, kept on the server so that
+        it follows them on every device. A session reads, in order: the voice
+        asked on the session itself (the `voice` query parameter of the voice
+        WebSocket, a one-off override for that session, which the voice pickers
+        do not send), the member's choice, the agent's voice, the
+        organization's default for the language, its fallback voice, the
+        platform's voice. A voice that is no longer offered, or that does not
+        speak the session's language, is skipped.
+
+        With `agent_voice`, `default` takes that agent's voice into account:
+        agent-factory passes the voice of the agent the picker is opened for
+        (agent-factory `GET /v1/voice/preference?agent_id=`, which clients call).
+      parameters:
+        - name: agent_voice
+          in: query
+          required: false
+          description: The voice of the agent the picker is opened for, `<model_id>/<voice_id>`.
+          schema:
+            type: string
+            maxLength: 300
+      responses:
+        '200':
+          description: The member's choice and the voices offered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicePreference'
+        '401':
+          description: No signed-in user.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: No `audio-transcriptions` permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      tags: [Audio]
+      operationId: setVoicePreference
+      summary: Record the voice or the speech rate the signed-in member chose
+      description: |
+        Changes the fields given, each on its own: a field left out keeps its
+        value, null goes back to the default. `voice` must be offered by the
+        member's organization, in any language; a session that it does not
+        speak skips it. `rate` is kept between 0.5 and 2; a voice session reads
+        it when the client sends no rate of its own.
+      parameters:
+        - name: agent_voice
+          in: query
+          required: false
+          description: As for GET.
+          schema:
+            type: string
+            maxLength: 300
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                voice:
+                  type: string
+                  nullable: true
+                  maxLength: 300
+                  description: The voice, `<model_id>/<voice_id>` (a `ref` of `voices`), or null for the default.
+                rate:
+                  type: number
+                  nullable: true
+                  description: The speech rate, a multiplier of the voice's own (kept between 0.5 and 2, rounded to two decimals), or null for the voice's own.
+                  example: 1.25
+      responses:
+        '200':
+          description: Recorded; the same answer as GET.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicePreference'
+        '400':
+          description: '`VOICE_NOT_OFFERED`: the organization does not offer this voice. `INVALID_RATE`: the rate is no number. `INVALID_BODY`: neither `voice` nor `rate`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [Audio]
+      operationId: resetVoicePreference
+      summary: Go back to the default voice and speech rate
+      responses:
+        '200':
+          description: Reset; the same answer as GET, `voice` and `rate` null.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicePreference'
   /v1/defaults:
     get:
       tags: [Defaults]
@@ -700,6 +815,14 @@ paths:
             Admin-only override for the per-org availability filter. Use `all`
             to bypass the filter, or a slug to impersonate that org's view.
             Ignored for non-admin callers.
+        - in: query
+          name: with_provider
+          schema:
+            type: string
+            enum: ["true", "false"]
+          description: |
+            When `"true"`, each item carries `provider` (see
+            `ServingProvider`). Any other value leaves it out.
       responses:
         '200':
           description: Paginated list of models.
@@ -1119,7 +1242,7 @@ paths:
       summary: Get a model by ID
       responses:
         '200':
-          description: Model document, plus `excluded_params`.
+          description: Model document, plus `excluded_params` and `provider`.
           content:
             application/json:
               schema:
@@ -1132,6 +1255,8 @@ paths:
                         items:
                           type: string
                         description: Request parameters dropped before the call — the serving provider entry's `options.excludeParameters` plus the model's `provider_config.exclude_params`.
+                      provider:
+                        $ref: '#/components/schemas/ServingProvider'
         '401':
           description: Missing or invalid authentication.
           content:
@@ -1539,6 +1664,79 @@ components:
         Send as `x-prismeai-api-key: iak_...`.
 
   schemas:
+    VoicePreference:
+      type: object
+      required: [voice, rate, active, default, voices]
+      properties:
+        voice:
+          type: string
+          nullable: true
+          description: The voice the member chose, `<model_id>/<voice_id>`; null for the default.
+        rate:
+          type: number
+          nullable: true
+          description: The speech rate the member chose, a multiplier of the voice's own (0.5 to 2); null for the voice's own. A voice session reads it when the client sends no rate.
+          example: 1.25
+        active:
+          type: boolean
+          description: Whether a session in `language` reads the member's choice (the organization still offers it and it speaks the language); false without a choice.
+        default:
+          type: object
+          description: The voice a session reads without the member's choice. A session also skips a catalog voice whose provider is not configured, which this answer does not check.
+          properties:
+            ref:
+              type: string
+              nullable: true
+              description: Its reference; null for the platform's voice outside the catalog.
+            name:
+              type: string
+            source:
+              type: string
+              enum: [agent, org_language, org_fallback, platform]
+        voices:
+          type: array
+          description: The voices the organization offers in `language`, as agent-factory `GET /v1/voice/availability?voices=true` lists them.
+          items:
+            type: object
+            properties:
+              ref:
+                type: string
+              model_id:
+                type: string
+              id:
+                type: string
+              name:
+                type: string
+              languages:
+                type: array
+                items:
+                  type: string
+              multilingual:
+                type: boolean
+              gender:
+                type: string
+              provider:
+                type: string
+              outside_eu:
+                type: boolean
+      example:
+        voice: openai-tts/nova
+        active: true
+        default:
+          ref: openai-tts/alloy
+          name: Alloy
+          source: org_language
+        voices:
+          - ref: openai-tts/alloy
+            model_id: openai-tts
+            id: alloy
+            name: Alloy
+            languages: [fr-FR]
+          - ref: openai-tts/nova
+            model_id: openai-tts
+            id: nova
+            name: Nova
+            languages: [fr-FR]
     Error:
       type: object
       required: [error]
@@ -2753,7 +2951,14 @@ components:
         items:
           type: array
           items:
-            $ref: '#/components/schemas/Model'
+            allOf:
+              - $ref: '#/components/schemas/Model'
+              - type: object
+                properties:
+                  provider:
+                    allOf:
+                      - $ref: '#/components/schemas/ServingProvider'
+                    description: Only with `with_provider=true`.
         total:
           type: integer
           description: Total number of matching documents (ignoring pagination).
@@ -2763,6 +2968,22 @@ components:
         limit:
           type: integer
           description: Effective page size (server-capped at 100).
+
+    ServingProvider:
+      type: string
+      nullable: true
+      enum: [openailike, bedrock, vertex, anthropic, openai, azure, null]
+      description: |
+        Type of the gateway provider entry that serves the model, and nothing
+        else from that entry. It is the provider type, not the configuration
+        key: `azure` is an entry of `providers.azure_openai.resources`
+        (matched on its `deployments`), the others are entries of
+        `providers.<type>` (matched on their `models`). Entries are walked in
+        the routing order (openailike, bedrock, vertex, anthropic, openai,
+        azure) and only count with their credentials, so the value is the
+        provider that serves the calls. `null` when no provider declares the
+        id: the model is not served. Independent of `display.brand`, which is
+        the maker.
 
     Defaults:
       type: object
