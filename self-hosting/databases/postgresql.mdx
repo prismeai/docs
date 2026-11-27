@@ -21,6 +21,7 @@ PostgreSQL holds three logical databases:
 
 - **Minimum: PostgreSQL 12\+** (14\+ recommended).
 - `sslmode=require` is mandatory on all connection strings if ssl is enforced by postgresql server.
+- Before PostgreSQL 15, the unique index on workspace secrets uses a different form, with the same effect: see [Unique index of workspace secrets](#unique-index-of-workspace-secrets).
 
 ## Recommended deployment
 
@@ -146,6 +147,63 @@ Full requirements and the go/no-go checklist are in [Production Readiness](/self
 - For major Postgres version jumps (e.g. 12 → 14), follow the cloud provider's blue/green or in-place upgrade procedure. Snapshot first.
 
 See [Operations / Updates](/self-hosting/operations/updates).
+
+### Unique index of workspace secrets
+
+A secret name is unique in its workspace, and per user for `scope: user` secrets. In `secure_secrets`, a workspace secret has no `user_id`, and a plain unique index treats two NULLs as different values, so it does not prevent two workspace secrets with the same name. The `workspaces` service therefore creates `secure_secrets_name_userId_workspaceId_nnd`, which does:
+
+- on PostgreSQL 15 and later, over `(name, user_id, workspace_id)` with `NULLS NOT DISTINCT`;
+- before 15, over `(name, COALESCE(user_id, ''), workspace_id)`. A missing user then compares like an empty one. No user id is empty, so the effect is the same.
+
+On a database created by an earlier version, the service migrates at startup, before the schema sync:
+
+1. It locks `secure_secrets` against writes, not against reads, for at most 5 seconds (`lock_timeout`). When several pods start at once, one migrates and the others find the index in place.
+2. Secrets sharing a name in a workspace are moved to `secure_secrets_duplicates`. The one kept is the most recently updated, then, on the same date, the one whose value was written most often. A warning logs the name, workspace and count of each set of duplicates: `Rows sharing a unique key moved to secure_secrets_duplicates`.
+3. It creates the new index and drops the previous one, `secure_secrets_name_userId_workspaceId`.
+
+If the lock cannot be taken within 5 seconds, the service logs `Could not create unique index, will retry at next start`, keeps the previous index and starts normally. Restart one `workspaces` pod when writes are quieter.
+
+#### The `secure_secrets_duplicates` table
+
+It only exists if duplicates were found. It sits next to `secure_secrets`, in the same database and schema, with every column of `secure_secrets` plus `moved_at`, and the same primary key `_id`. Values stay encrypted with their workspace's key: the table is affected by key loss and rotation like `secure_secrets` (see [Recover a Lost Encryption Key](/self-hosting/operations/encryption-keys)).
+
+Inspect it next to the secret that was kept:
+
+```sql
+SELECT d._id, d.name, d.workspace_id, d.updated_at, d.material_version, d.moved_at,
+       s._id AS kept_id, s.updated_at AS kept_updated_at
+FROM secure_secrets_duplicates d
+LEFT JOIN secure_secrets s
+  ON s.workspace_id = d.workspace_id AND s.name = d.name AND s.user_id IS NULL
+ORDER BY d.workspace_id, d.name;
+```
+
+To put back a moved secret instead of the one kept, replace the row in one transaction. References already issued for the kept secret stop resolving, and automations read the restored value from then on:
+
+```sql
+\set moved_id '<_id from secure_secrets_duplicates>'
+
+BEGIN;
+DELETE FROM secure_secrets s
+USING secure_secrets_duplicates d
+WHERE d._id = :'moved_id'
+  AND s.workspace_id = d.workspace_id AND s.name = d.name AND s.user_id IS NULL;
+
+INSERT INTO secure_secrets
+SELECT * FROM jsonb_populate_record(
+  NULL::secure_secrets,
+  (SELECT to_jsonb(d) FROM secure_secrets_duplicates d WHERE d._id = :'moved_id')
+);
+
+DELETE FROM secure_secrets_duplicates WHERE _id = :'moved_id';
+COMMIT;
+```
+
+When the secrets kept are the right ones, drop the table:
+
+```sql
+DROP TABLE secure_secrets_duplicates;
+```
 
 ## Scaling
 
