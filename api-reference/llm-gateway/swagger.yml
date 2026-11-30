@@ -545,7 +545,12 @@ paths:
         voice of the catalog; other callers, the voices their organization
         offers (`settings.llm.voices.allowed`, every one when it lists none) of
         the models it may use (visible to it and in its allowed models) and
-        that their role and API key grant.
+        that their role and API key grant. Whoever governs the organization's
+        models (`llm-gateway:models:write`, which opens Agents Controls, or a
+        wildcard over it such as `llm-gateway:*`; `orgs:manage`; `*`) also
+        hears the voices the organization does not offer yet, of those same
+        models: they choose the voices to offer. Sessions keep to the voices
+        offered.
 
         Rate limited per user (`config.voice.quotas.per_user.previews_per_hour`,
         30 by default). The characters and their cost
@@ -567,7 +572,7 @@ paths:
                 text:
                   type: string
                   maxLength: 200
-                  description: The sentence; the voice's `sample_text` by default, else a greeting.
+                  description: The sentence; else the voice's `sample_text`, else the model's `sample_texts` for the voice's language, else a greeting in that language.
                 rate:
                   type: string
                   maxLength: 8
@@ -709,6 +714,90 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VoicePreference'
+  /v1/voice/providers/{provider}/voices:
+    get:
+      tags: [Audio]
+      operationId: listProviderVoices
+      summary: List the voices of a speech provider
+      description: |
+        The voices a speech provider offers, read with the gateway's saved
+        credentials, to import them into a speech model (Govern › Models).
+        No credential nor token reaches the caller.
+
+        - `google`: the service account of `config.providers.vertex`, on the
+          global host or the `region` one (`eu`, `us`);
+        - `azure_speech`: the key of `resource`, a resource of
+          `config.providers.azure_openai`, on its custom domain or on the
+          endpoint of `region` (a bare Azure region);
+        - `openai`: its fixed list of 13 multilingual voices.
+
+        Requires the `llm-gateway:models:write` permission.
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [google, azure_speech, openai]
+        - name: region
+          in: query
+          schema:
+            type: string
+          description: google, `eu`, `us` or `global`; azure_speech, a bare Azure region.
+        - name: resource
+          in: query
+          schema:
+            type: string
+          description: azure_speech only, the `config.providers.azure_openai` resource whose key lists the voices.
+      responses:
+        '200':
+          description: The provider's voices.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  provider:
+                    type: string
+                  region:
+                    type: string
+                  resource:
+                    type: string
+                  total:
+                    type: integer
+                  voices:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          description: The provider's voice id (`fr-FR-Chirp3-HD-Aoede`).
+                        name:
+                          type: string
+                          description: '`Aoede` for a Chirp 3 HD voice, the tier and the letter otherwise (`Neural2 A`); the local name on Azure.'
+                        languages:
+                          type: array
+                          items:
+                            type: string
+                        gender:
+                          type: string
+                          enum: [female, male, neutral]
+                        tier:
+                          type: string
+                          description: The voice range (`Chirp3-HD`, `Neural2`, `Wavenet`, `Standard`…; `Neural` on Azure; empty for OpenAI).
+                        multilingual:
+                          type: boolean
+        '400':
+          description: '`INVALID_REGION`.'
+        '403':
+          description: The `llm-gateway:models:write` permission is missing.
+        '404':
+          description: '`UNKNOWN_PROVIDER`, or `PROVIDER_NOT_CONFIGURED` (no service account, no such Azure resource with a key).'
+        '405':
+          description: Not a GET.
+        '502':
+          description: '`PROVIDER_LIST_FAILED`: the provider did not list its voices (details in an `error` event, `VoiceProviderListFailed`).'
   /v1/defaults:
     get:
       tags: [Defaults]
@@ -2681,16 +2770,16 @@ components:
               properties:
                 provider:
                   type: string
-                  enum: [azure_speech, openai]
+                  enum: [azure_speech, openai, google]
                 model:
                   type: string
-                  description: 'The provider''s model (`gpt-4o-mini-tts`): letters, digits, underscores, dots, colons and dashes.'
+                  description: 'The provider''s model (`gpt-4o-mini-tts`; for Google, a Gemini voice model such as `gemini-2.5-flash-tts`, none for the other Google voices): letters, digits, underscores, dots, colons and dashes.'
                 resource:
                   type: string
                   description: azure_speech only. Name of a `config.providers.azure_openai` resource, whose key and custom domain speak the voices.
                 region:
                   type: string
-                  description: azure_speech only. Regional endpoint (`swedencentral`) instead of the resource's custom domain.
+                  description: azure_speech, a regional endpoint (`swedencentral`) instead of the resource's custom domain. google, `eu` or `us`, the regional endpoint of Cloud Text-to-Speech instead of the global one, which a model saved without `region` uses (only the AI Governance form proposes `eu` by default). Google voices use the service account of `config.providers.vertex`.
                 hosting:
                   type: string
                   description: Where the provider runs, as shown to administrators.
@@ -2725,7 +2814,13 @@ components:
               sample_text:
                 type: string
                 maxLength: 300
-                description: The sentence a preview reads.
+                description: The sentence a preview reads, instead of the one of its language.
+        sample_texts:
+          type: object
+          additionalProperties:
+            type: string
+            maxLength: 300
+          description: 'Speech models only. The sentence a preview reads per language (`{"fr-FR": "…"}`), for the voices without their own `sample_text`.'
         pricing:
           type: object
           description: Cost configuration used to compute `usage.cost`.
