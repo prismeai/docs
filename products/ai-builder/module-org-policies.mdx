@@ -1,6 +1,6 @@
 ---
 title: "Org Policies Module"
-description: "Read the effective policy of an organization from an automation: platform defaults, plan values, organization settings and exceptions"
+description: "Read the effective policy of an organization from an automation (platform defaults, plan values, organization settings and exceptions), and count consumptions against its quotas"
 ---
 
 Runtime modules are the built-in capabilities you call from automations, and the **org-policies** module reads organization policies. A policy is a document a product defines (`<product>/<name>`, for example `llm-gateway/quotas`) and that several layers fill:
@@ -10,7 +10,7 @@ Runtime modules are the built-in capabilities you call from automations, and the
 3. the **organization** document;
 4. the organization **entries** of the subject: its role (`role:<slug>`), its groups in the alphabetical order of their slugs (`group:<slug>`), then the user (`user:<id>`).
 
-Each layer overrides the previous one field by field, then the platform merge rules apply (`locked`, `ceiling`, `floor`, `subset`, `union`). Expired entries are ignored. Policies and entries are written through the API (`/v2/orgs/{orgSlug}/policies`); the module only reads them.
+Each layer overrides the previous one field by field, then the platform merge rules apply (`locked`, `ceiling`, `floor`, `subset`, `union`). Expired entries are ignored. Policies and entries are written through the API (`/v2/orgs/{orgSlug}/policies`). The module only reads them, and counts the [quotas](#quotas-consumequota-and-getquota) they define.
 
 ## get: the effective policy
 
@@ -118,6 +118,118 @@ An organization cannot grant this to itself: it exists only in the instance conf
 - **Schedules**: a scheduled run has no organization and no user. Only a privileged workspace can read, passing `org`.
 - **Agents** running under their service account read the organization of their token.
 
+## Quotas: consumeQuota and getQuota
+
+A quota is a key of a policy document that the product counts a consumption against: an LLM budget per user, voice minutes, indexed pages… The limit is resolved like any policy value, so the platform, plan, organization, role, group and user levels apply. The module counts and reports; it **never refuses**. The automation reads the mode and decides to block, degrade or warn.
+
+```yaml
+# llm-gateway/quotas, organization document
+user_budget:
+  enabled: true
+  limit: 50000000            # integer, in the unit of the product; 0 blocks at once
+  unit: micro_usd            # label only
+  period: { type: month, tz: Europe/Paris }   # month | week | day | window (seconds) | none
+  thresholds:                # sorted by at, in percent of the limit
+    - { name: warning, at: 80 }
+    - { name: degraded, at: 100 }
+    - { name: blocked, at: 120 }
+  resolve: [role, group, user]   # optional: the exception levels that apply, all by default
+```
+
+`limit` and `period` are required when the quota is enabled. Threshold names are unique, `normal` is reserved, and `at` is above 0. The values are checked when they are read: an invalid effective quota fails with `ORG_QUOTA_INVALID`.
+
+The limit is resolved differently from other policy values in two ways:
+- Of several **groups**, the most favorable one wins rather than the last by slug. A group excluding the subject (`enabled: false`) wins, otherwise the highest `limit`. On a tie, the first slug in alphabetical order wins. The other fields of the quota (thresholds, period) come from that group.
+- **`resolve`** limits the exception levels: with `resolve: [user]`, the `role:` and `group:` entries are ignored for this quota.
+
+The platform rules apply last. A `user:` exception at 400 under a plan ceiling at 300 gives 300, with `source: plan`.
+
+```yaml
+- run:
+    module: org-policies
+    function: consumeQuota
+    parameters:
+      policy: quotas
+      name: user_budget
+      consume: '{{cost}}'      # integer; negative for a refund
+    output: quota
+- conditions:
+    '{{quota.mode}} == "blocked"':
+      - set: { name: blocked, value: true }
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `policy` | string | yes | Policy holding the quota |
+| `name` | string | yes | Key of the quota in the policy |
+| `consume` | integer | yes (`consumeQuota`) | Amount to add, negative for a refund. A string holding an integer is accepted. `0` only reads |
+| `subject` | string | no | `user:<id>`, `org` (one counter for the whole organization), or `<type>:<id>` (`apikey:…`, `workspace:…`, a counter of its own at the organization level). Defaults to the user of the run |
+| `product` | string | no | Defaults to the slug of the workspace running |
+| `org` | string | no | Defaults to the organization of the session |
+
+Both functions return:
+
+| Field | Description |
+|---|---|
+| `enabled` | `false` when the subject is excluded, or when the policy has no such quota |
+| `limit` | The resolved limit, `null` when the policy has no such quota |
+| `source` | The level that set the limit (or the exclusion): `platform`, `plan`, `orgOverride`, `org`, `role:<slug>`, `group:<slug>`, `user:<id>` |
+| `used` | The counter after this call |
+| `remaining` | `limit - used`, never negative |
+| `percent` | `used / limit × 100`, rounded to one decimal, may exceed 100. `null` when the limit is 0 |
+| `mode` | The highest threshold reached, `normal` below all of them. Always `normal` for an excluded subject |
+| `mode_before` | The mode before this call |
+| `crossed` | The thresholds this call crossed upwards, in increasing order. Always empty for `getQuota` |
+| `period` | `{ type, id, start }`, for example `{ type: month, id: 2026-11, start: 2026-10-31T23:00:00Z }` |
+| `reset_at` | When the next period starts |
+
+Details:
+- **Concurrency**: the counter is incremented atomically. Under concurrent calls, a threshold is crossed by exactly one call.
+- **Refunds** lower the counter down to 0, never below. They cross no threshold and emit no event.
+- **Excluded subjects** (`enabled: false`) are still counted. Their consumption stays visible, and the counter is right if the exclusion is lifted during the period.
+- A **missing quota** is counted too, with `enabled: false` and `source: null`. The product decides whether to call.
+- **A limit of 0** is in its highest mode before any consumption. The first positive consumption returns `mode_before: normal` and crosses every threshold, with one event.
+- **Periods**: `month`, `week` (ISO, `2026-W48`) and `day` start at midnight in `tz` (UTC by default). A `window` of `seconds` starts at the first consumption of the subject. `none` never resets. Changing `period` or `tz` during a period starts a new counter from 0.
+- **A limit changed** during the period applies at the next call, against the same counter.
+
+### quotas.threshold.crossed
+
+Each `consumeQuota` call that crosses at least one threshold emits one `quotas.threshold.crossed` event in the product workspace. Automations can listen to it, but cannot emit it themselves:
+
+```json
+{
+  "orgSlug": "acme", "product": "llm-gateway", "policy": "quotas", "quota": "user_budget",
+  "subject": "user:u_123", "mode_before": "normal", "mode": "warning", "crossed": ["warning"],
+  "used": 41000000, "limit": 50000000, "source": "group:sales",
+  "period": { "type": "month", "id": "2026-11", "start": "2026-10-31T23:00:00.000Z" }
+}
+```
+
+The product may emit its own business event as well.
+
+### validateQuota
+
+`validateQuota` checks a quota value without reading anything, and needs no right. A product's policy validator webhook can return its answer as is:
+
+```yaml
+- run:
+    module: org-policies
+    function: validateQuota
+    parameters:
+      value: '{{body.value.user_budget}}'
+      path: user_budget          # optional prefix of the error paths
+    output: result               # { valid, errors: [{ path, message }] }
+```
+
+### Who counts, who reads
+
+| Function | Allowed when |
+|---|---|
+| `consumeQuota` | The workspace running **is the product**, and the organization can be read as for `get`. No other workspace can inflate or refund a counter |
+| `getQuota` | The workspace running is the product, or the subject is the user of the run (`user:<their id>`, from any workspace), or the user has a right on the policy entries (`<product>:<name>:read`…, as for `get`), or a privileged workspace |
+
+Counters live in the runtime's rate-limit Redis (`RATE_LIMITS_STORAGE_*`). The counter of a calendar period is kept until the end of the following period.
+
 ## Errors
 
 Errors carry a code in `details.code`, so the automation can choose its fallback:
@@ -127,6 +239,8 @@ Errors carry a code in `details.code`, so the automation can choose its fallback
 | `ORG_POLICY_FORBIDDEN` | Not a member of the organization read, no right on the entries asked for, or `subject` is not a member |
 | `ORG_POLICY_UNAVAILABLE` | The API cannot be reached and nothing is in cache, or the membership of the user read cannot be checked |
 | `ORG_POLICY_INVALID` | Missing or malformed parameter (`name`, `product`, `subject`, `key`) |
+| `ORG_QUOTA_INVALID` | Quotas: `consume` is not an integer, the subject is malformed (`agent:` subjects are not supported yet), or the effective quota is invalid (the message gives the path) |
+| `ORG_QUOTA_UNAVAILABLE` | Quotas: the rate-limit Redis cannot be reached, or is deactivated (`RATE_LIMITS_STORAGE_HOST=deactivated`) |
 
 ```yaml
 - run:
