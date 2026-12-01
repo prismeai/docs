@@ -282,6 +282,7 @@ For a quota counted by calendar period (`month`, `week`, `day`), `listQuotaSubje
 - **`period`**: the id of the current period (the default) or of the one before, the only ones the counters keep. Any other id gives an empty ranking.
 - A quota counted by `window` or without period has no common period: both functions fail with `ORG_QUOTA_NOT_RANKED`. Read its subjects one by one with `getQuota`.
 - The cursor is an offset: a subject whose rank changes between two pages may be seen twice or skipped.
+- **One period per ranking: the one of the organization level.** A member whose `role:`, `group:` or `user:` entry changes `period` or `tz` (for example interns counted by week under a monthly quota) is counted in another period, so they are neither in the ranking nor in the summary. `getQuota` reads them.
 - The counts by mode start with the counters written by this version. A counter of the current period written before enters them at its next consumption.
 
 ### Through the API
@@ -293,7 +294,7 @@ The same reads are API routes of the organization, for its admins and its users:
 | `GET /v2/orgs/{org}/quotas/{product}/{policy}/{quota}/subjects` | `<product>:<policy>:read` or `:write`, a wildcard covering it (so the Owner), or an org API key holding one | `listQuotaSubjects` (query `mode`, `order`, `limit`, `cursor`, `period`) |
 | `GET …/{quota}/summary` | Same | `quotaSummary` (query `period`) |
 | `GET …/{quota}/subjects/{subject}` | Same, or the subject itself (`user:<own id>`) | `getQuota` for that subject, resolved live |
-| `GET /v2/me/quotas` | A user, in their active organization | `{ org, quotas: [{ product, policy, quota, …getQuota }] }`: the quotas they consumed in the current period of each, resolved live |
+| `GET /v2/me/quotas` | A user, in their active organization | `{ org, quotas: [{ product, policy, quota, …getQuota }] }`: the quotas the platform declares, in the current period of each, resolved live |
 
 ```bash
 # The subjects in mode "blocked", then the counts by mode
@@ -305,7 +306,19 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 They answer the same bodies as `listQuotaSubjects` and `quotaSummary` above.
 
-`/v2/me/quotas` only lists the quotas the user consumed in their current period: a quota configured but never counted for them is not listed, even at `limit: 0`. Call `getQuota` to show it at zero.
+### Declaring the quotas of a product
+
+`/v2/me/quotas` lists the quotas a **platform policy declares**, in a `quotas` field of its envelope (beside `merge` and `validator`, not in the document). The product declares them when it sets up its platform policy:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $SUPER_ADMIN_TOKEN" -H "If-Match: 0" \
+  "$API_URL/v2/orgs/platform/policies/llm-gateway/quotas" \
+  -d '{ "quotas": ["user_budget"], "document": { "user_budget": { "enabled": true, "limit": 50000000, "period": { "type": "month" } } } }'
+```
+
+- Platform policies only: on an organization policy, `quotas` is refused with `422 QUOTAS_PLATFORM_ONLY`.
+- Each name must be a quota of the document, valid as `validateQuota` checks it, else `422 INVALID_QUOTAS` with the path (`quotas.0`, `document.user_budget.limit`…).
+- A declared quota is listed for every user, at `used: 0` before they consume it (in its highest mode at `limit: 0`). A quota the policy of the organization does not have (`source: null`) is left out, and so is a quota no platform policy declares.
 
 The errors are those of the module, with an HTTP status: `ORG_POLICY_FORBIDDEN` (403), `ORG_QUOTA_INVALID`, `ORG_QUOTA_NOT_RANKED`, `ORG_POLICY_INVALID` (400), `ORG_QUOTA_UNAVAILABLE`, `ORG_POLICY_UNAVAILABLE` (503). `ORG_QUOTAS_TIMEOUT` (api-gateway, 5000 ms by default) bounds the read.
 
