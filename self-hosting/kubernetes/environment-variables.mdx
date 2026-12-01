@@ -462,7 +462,10 @@ When users can have their account on several Prisme.ai instances (for example on
 | ADDITIONAL*GLOBAL_VARS*\*                                | runtime | Additional variables available from global context (e.g., ADDITIONAL_GLOBAL_VARS_apiUrl becomes `{{global.apiUrl}}`) | None                                                     |
 | WORKSPACE*CONFIG*`{{workspaceSlug}}`\_`{{variableName}}` | runtime | Variables available for specific workspaces                                                                          | None                                                     |
 | APP*CONFIG*`{{appSlug}}`\_`{{variableName}}`             | runtime | Variables available for specific apps                                                                                | None                                                     |
-| FETCH_FORBIDDEN_HOSTS                                    | runtime | Comma-separated list of forbidden hostnames in fetch instruction                                                     |                                                          |
+| FETCH_FORBIDDEN_HOSTS                                    | runtime | Comma-separated hostnames the `fetch` instruction never calls, `*` allowed at the start or the end (`*.internal`, `admin.*`). `localhost` and `127.0.0.1` are always forbidden. `none` turns off every destination check, address checks included: for local and test environments only. See [Outbound calls of automations](#outbound-calls-of-automations) | `localhost,127.0.0.1` |
+| FETCH_PRIVATE_ADDRESSES_MODE                             | runtime | What `fetch` does with a private, loopback or reserved address: `log` lets the call through and logs it, `block` refuses it with `ForbiddenAddress`. On direct calls, link-local and cloud metadata addresses are refused in both modes. Case-insensitive; any other value stops the runtime at startup. Introduced in v27.11.1 | log |
+| FETCH_ALLOWED_PRIVATE_HOSTS                              | runtime | Comma-separated hostnames, IPs or CIDR ranges (`10.20.0.0/16`) that stay reachable in `block` mode although private, such as on-premise services. Hostnames are compared exactly: no port, wildcard or trailing dot. Never applies to link-local and cloud metadata addresses. Introduced in v27.11.1 | None |
+| FETCH_TRUST_PROXY_FILTERING                              | runtime | `true`: in `block` mode, the destinations sent through an egress proxy are left to the proxy's filtering instead of being resolved by the runtime first. Introduced in v27.11.1 | false |
 | FETCH_MAX_RETRIES                                        | runtime | Maximum automatic retries of a `fetch` request. Lowered per call with the `maxRetries` option, never raised           | 4                                                        |
 | FETCH_RETRY_CODES                                        | runtime | Error codes that trigger fetch retries                                                                               | ECONNRESET,UND_ERR_SOCKET,EPIPE,EHOSTUNREACH,ENETUNREACH |
 | FETCH_RETRY_STATUS                                       | runtime | Response status codes that trigger fetch retries                                                                     | 429,503,502                                              |
@@ -515,6 +518,40 @@ same proxies unbuffered.
 
 <Note>
 **`FETCH_EMIT_REQUEST_EVENT` for outbound-traffic auditing.** Off by default. When enabled, every `fetch` instruction emits a `runtime.fetch.requested` event just **before** the request is dispatched — so a call that hangs, times out or crashes still leaves a trace of the URL it targeted. The payload carries request metadata only (method, URL, header **names**, content-type, body size) and **never** any request body nor any header value, so it is safe to persist and search. Failures are still reported separately by `runtime.fetch.failed`. Intra-platform workspace→workspace calls (webhook direct calls) are not audited. Platform-wide switch only — it cannot be toggled per `fetch`.
+</Note>
+
+#### Outbound calls of automations
+
+Since v27.11.1, the `fetch` instruction checks where each call goes, redirects included:
+
+- **Forbidden hostnames.** A hostname listed in `FETCH_FORBIDDEN_HOSTS` is refused before any request.
+- **Resolved address.** On a direct call, the address the hostname resolves to is checked when the connection opens. An IP written in the URL is checked the same way before any request, through an egress proxy too:
+  - link-local addresses (`169.254.0.0/16`, `fe80::/10`) and the metadata addresses of cloud providers (AWS, Azure, Google Cloud, Oracle, Alibaba) are refused whatever `FETCH_PRIVATE_ADDRESSES_MODE` and `FETCH_ALLOWED_PRIVATE_HOSTS` say, with a `ForbiddenAddress` network error;
+  - private, loopback, CGNAT and reserved addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `100.64.0.0/10`…) follow `FETCH_PRIVATE_ADDRESSES_MODE`.
+- **Calls through an egress proxy.** The runtime connects to the proxy, not to the destination: a hostname is only resolved and checked in `block` mode without `FETCH_TRUST_PROXY_FILTERING`. See the Note below.
+- **Platform endpoints.** The hosts **and ports** of `API_URL`, `INTERNAL_API_URL` and the egress proxies (`HTTP_PROXY`, `HTTPS_PROXY`) stay reachable whatever the mode. Another port on the same host does not.
+- **Redirects.** Each redirect is checked like the first request, up to 20 redirects. Towards another origin, only generic headers follow, and a redirect that would resend the body fails with `ForbiddenRedirect`. See [Automations → Redirects and response size](/products/ai-builder/automations#redirects-and-response-size).
+
+All these variables go in `prismeai-runtime.env` with Helm.
+
+<Steps>
+<Step title="Inventory the private destinations in log mode">
+Keep `FETCH_PRIVATE_ADDRESSES_MODE` at `log`, the default. Each private destination an automation calls is logged by the runtime as `Fetch destination would be refused with FETCH_PRIVATE_ADDRESSES_MODE=block`, with its hostname and address, once per hour and per destination. The log never carries the URL, headers or body.
+</Step>
+<Step title="List the destinations to keep">
+Add the legitimate ones to `FETCH_ALLOWED_PRIVATE_HOSTS`: services of the cluster called by their service name, self-hosted models on a private network, internal APIs. List the exact hostname as the automation writes it, or its IP range.
+</Step>
+<Step title="Switch to block mode">
+Set `FETCH_PRIVATE_ADDRESSES_MODE=block` and restart the runtime. Calls to private addresses not listed now fail with `ForbiddenAddress`.
+</Step>
+</Steps>
+
+<Note>
+**Behind an egress proxy**, the proxy resolves and reaches the destination itself, so the runtime's check of the resolved address does not apply. In `block` mode, the runtime resolves each hostname before sending it to the proxy, refuses the addresses it would refuse on a direct call, and refuses a hostname it cannot resolve. In `log` mode, or with `FETCH_TRUST_PROXY_FILTERING=true`, hostnames go to the proxy unchecked, cloud metadata names included. Whatever `FETCH_PRIVATE_ADDRESSES_MODE`, the proxy's rules must therefore refuse the internal network and the cloud metadata addresses. On a platform without external DNS, set `FETCH_TRUST_PROXY_FILTERING=true` so that the hostnames the pods cannot resolve are left to the proxy.
+</Note>
+
+<Note>
+**Cloud identity of the pods.** Since direct calls to metadata addresses are refused, an automation cannot get a token from the identity of the platform's pods (Workload Identity on GKE, instance roles on AWS, managed identities on Azure). Give the apps that need a cloud token their own credentials, such as a service account key for Google Vertex.
 </Note>
 
 ### Workspaces Service
