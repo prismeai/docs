@@ -225,12 +225,120 @@ The product may emit its own business event as well.
     output: result               # { valid, errors: [{ path, message }] }
 ```
 
+### Ranking and summary: listQuotaSubjects and quotaSummary
+
+For a quota counted by calendar period (`month`, `week`, `day`), `listQuotaSubjects` ranks its subjects by consumption, and `quotaSummary` counts them by mode:
+
+```yaml
+- run:
+    module: org-policies
+    function: listQuotaSubjects
+    parameters:
+      policy: quotas
+      name: user_budget
+      mode: blocked          # optional: only the subjects in this mode
+      order: desc            # desc (default) or asc
+      limit: 50              # 1 to 200
+      cursor: '{{next}}'     # next_cursor of the page before
+    output: page
+```
+
+```json
+{
+  "period": { "type": "month", "id": "2026-11", "reset_at": "2026-12-01T00:00:00.000Z" },
+  "subjects": [
+    { "subject": "user:u_123", "used": 181000000, "limit": 150000000, "percent": 120.7, "mode": "blocked",
+      "enabled": true, "source": "user:u_123", "resolved_at": "2026-11-29T18:02:11.000Z" }
+  ],
+  "next_cursor": "NTA"
+}
+```
+
+`quotaSummary` counts the subjects instead of listing them. Its `subjects` is therefore a number, where `listQuotaSubjects` returns a list:
+
+```yaml
+- run:
+    module: org-policies
+    function: quotaSummary
+    parameters:
+      policy: quotas
+      name: user_budget
+      period: 2026-11        # optional, the current period by default
+    output: summary
+```
+
+```json
+{
+  "period": { "type": "month", "id": "2026-11", "reset_at": "2026-12-01T00:00:00.000Z" },
+  "subjects": 1840,
+  "excluded": 12,
+  "by_mode": { "normal": 1700, "warning": 98, "degraded": 22, "blocked": 8 }
+}
+```
+
+`subjects` counts every subject of the period, the excluded included. `excluded` counts them apart, and `by_mode` counts the others: `normal`, the thresholds of the current quota, and any former mode a subject is still in. So `subjects` = `excluded` + the sum of `by_mode` (1840 = 12 + 1828).
+
+- **What the ranking shows is what the last consumption of each subject stored**: its limit, mode and `source`, resolved then (`resolved_at`). After a change of the policy, a subject shows its former limit until it consumes again. `getQuota` resolves one subject live.
+- **`period`**: the id of the current period (the default) or of the one before, the only ones the counters keep. Any other id gives an empty ranking.
+- A quota counted by `window` or without period has no common period: both functions fail with `ORG_QUOTA_NOT_RANKED`. Read its subjects one by one with `getQuota`.
+- The cursor is an offset: a subject whose rank changes between two pages may be seen twice or skipped.
+- **One period per ranking: the one of the organization level.** A member whose `role:`, `group:` or `user:` entry changes `period` or `tz` (for example interns counted by week under a monthly quota) is counted in another period, so they are neither in the ranking nor in the summary. `getQuota` reads them.
+- The counts by mode start with the counters written by this version. A counter of the current period written before enters them at its next consumption.
+
+### Through the API
+
+The same reads are API routes of the organization, for its admins and its users:
+
+| Route | Allowed when | Answer |
+|---|---|---|
+| `GET /v2/orgs/{org}/quotas/{product}/{policy}/{quota}/subjects` | `<product>:<policy>:read` or `:write`, a wildcard covering it (so the Owner), or an org API key holding one | `listQuotaSubjects` (query `mode`, `order`, `limit`, `cursor`, `period`) |
+| `GET …/{quota}/summary` | Same | `quotaSummary` (query `period`) |
+| `GET …/{quota}/subjects/{subject}` | Same, or the subject itself (`user:<own id>`) | `getQuota` for that subject, resolved live |
+| `GET /v2/me/quotas` | A user, in their active organization | `{ org, quotas: [{ product, policy, quota, …getQuota }] }`: the quotas the platform declares, in the current period of each, resolved live |
+
+```bash
+# The subjects in mode "blocked", then the counts by mode
+curl -H "Authorization: Bearer $TOKEN" \
+  "$API_URL/v2/orgs/acme/quotas/llm-gateway/quotas/user_budget/subjects?mode=blocked&limit=50"
+curl -H "Authorization: Bearer $TOKEN" \
+  "$API_URL/v2/orgs/acme/quotas/llm-gateway/quotas/user_budget/summary"
+```
+
+They answer the same bodies as `listQuotaSubjects` and `quotaSummary` above.
+
+### Declaring the quotas of a product
+
+`/v2/me/quotas` lists the quotas a **platform policy declares**, in a `quotas` field of its envelope (beside `merge` and `validator`, not in the document). The product declares them when it sets up its platform policy:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $SUPER_ADMIN_TOKEN" -H "If-Match: 0" \
+  "$API_URL/v2/orgs/platform/policies/llm-gateway/quotas" \
+  -d '{ "quotas": ["user_budget"], "document": { "user_budget": { "enabled": true, "limit": 50000000, "period": { "type": "month" } } } }'
+```
+
+- Platform policies only: on an organization policy, `quotas` is refused with `422 QUOTAS_PLATFORM_ONLY`.
+- Each name must be a quota of the document, valid as `validateQuota` checks it, else `422 INVALID_QUOTAS` with the path (`quotas.0`, `document.user_budget.limit`…).
+- A declared quota is listed for every user, at `used: 0` before they consume it (in its highest mode at `limit: 0`). A quota the policy of the organization does not have (`source: null`) is left out, and so is a quota no platform policy declares. A quota that cannot be read at the moment is listed apart, the others still answered:
+
+```json
+{
+  "org": "acme",
+  "quotas": [{ "product": "llm-gateway", "policy": "quotas", "quota": "user_budget", "used": 12000000, "limit": 50000000, "mode": "normal", … }],
+  "unavailable": [{ "product": "voice", "policy": "quotas", "quota": "minutes", "error": "ORG_POLICY_UNAVAILABLE" }]
+}
+```
+
+`unavailable` is only there when some quota cannot be read, even every one: the route still answers 200. `ORG_POLICY_UNAVAILABLE`: its policy cannot be reached right now (read again a moment later). `ORG_QUOTA_INVALID`: the quota resolved for the user is invalid (an organization document or entry broke it), until an admin fixes it. The route answers `503` only when the quota counters (the rate-limit Redis) or the membership of the user cannot be read.
+
+The errors are those of the module, with an HTTP status: `ORG_POLICY_FORBIDDEN` (403), `ORG_QUOTA_INVALID`, `ORG_QUOTA_NOT_RANKED`, `ORG_POLICY_INVALID` (400), `ORG_QUOTA_UNAVAILABLE`, `ORG_POLICY_UNAVAILABLE` (503). `ORG_QUOTAS_TIMEOUT` (api-gateway, 5000 ms by default) bounds the read. The api-gateway reads the runtime with the platform's `INTERNAL_API_KEY`: set it on both services, or these routes answer 503.
+
 ### Who counts, who reads
 
 | Function | Allowed when |
 |---|---|
 | `consumeQuota` | The workspace running **is the product**, and the organization can be read as for `get`. No other workspace can inflate or refund a counter |
 | `getQuota` | The workspace running is the product, or the subject is the user of the run (`user:<their id>`, from any workspace), or the user has a right on the policy entries (`<product>:<name>:read`…, as for `get`), or a privileged workspace |
+| `listQuotaSubjects`, `quotaSummary` | The workspace running is the product, or the user has a right on the policy entries, or a privileged workspace |
 
 Counters live in the runtime's rate-limit Redis (`RATE_LIMITS_STORAGE_*`, the contexts Redis when they are not set). The counter of a calendar period is kept until the end of the following period.
 
@@ -247,7 +355,8 @@ Errors carry a code in `details.code`, so the automation can choose its fallback
 | `ORG_POLICY_FORBIDDEN` | Not a member of the organization read, no right on the entries asked for, or `subject` is not a member |
 | `ORG_POLICY_UNAVAILABLE` | The API cannot be reached and nothing is in cache, or the membership of the user read cannot be checked |
 | `ORG_POLICY_INVALID` | Missing or malformed parameter (`name`, `product`, `subject`, `key`) |
-| `ORG_QUOTA_INVALID` | Quotas: `consume` is not an integer, the subject is malformed (`agent:` subjects are not supported yet), or the effective quota is invalid (the message gives the path) |
+| `ORG_QUOTA_INVALID` | Quotas: `limit`, `order`, `cursor` or `period` malformed, `consume` is not an integer, the subject is malformed (`agent:` subjects are not supported yet), or the effective quota is invalid (the message gives the path) |
+| `ORG_QUOTA_NOT_RANKED` | Quotas: a ranking or a summary of a quota counted by `window` or without period |
 | `ORG_QUOTA_UNAVAILABLE` | Quotas: the rate-limit Redis cannot be reached, is deactivated (`RATE_LIMITS_STORAGE_HOST=deactivated`), or does not answer within 2 s. A disconnected Redis counts nothing; a connection still open but stuck may still count the consumption once it answers again, so a retry may count twice |
 
 ```yaml
