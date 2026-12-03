@@ -3,7 +3,7 @@ title: "Hooks"
 description: "Intercept the agent pipeline at lifecycle events to inspect, modify, allow or block messages, files and LLM calls, and the exact request/response contract your endpoint must implement."
 ---
 
-**Hooks** let you plug custom logic into an agent's runtime pipeline. At defined lifecycle events (when a message arrives, before/after the LLM call, when a file is ingested or about to be uploaded), a hook can **inspect**, **modify**, **allow** or **block** the payload by calling an external endpoint, a platform-provided automation, or by evaluating a declarative policy in the browser.
+**Hooks** let you plug custom logic into an agent's runtime pipeline. At defined lifecycle events (when a message arrives, before/after the LLM call, when a file is ingested or about to be uploaded), a hook can **inspect**, **modify**, **allow** or **block** the payload by calling an external endpoint, a platform-provided automation, or by evaluating a declarative file policy, in the browser before an upload and on the server when a document is indexed.
 
 Typical uses: PII redaction, toxicity / classification blocking, citation enforcement, file MIME or watermark checks, antivirus scanning, and the **client-side file-classification gate** (block a document before it ever leaves the browser).
 
@@ -32,7 +32,7 @@ A hook subscribes to one or more events:
 |-------|---------------|-------|-------------|
 | `before_upload` | In the **browser**, before a file is uploaded | client | Client-side file-classification gate (see below) |
 | `before_file_ingest` | Before a file enters the indexing pipeline | server | MIME/type allow-list, size cap, antivirus |
-| `after_file_parse` | After a file has been parsed to text, before chunking/embedding | server | Watermark / sensitivity-marking detection, redaction |
+| `after_file_parse` | After a file has been parsed to text, before chunking/embedding | server | Watermark / sensitivity-marking detection, redaction, org and platform file policies ([at indexing](#file-policies-at-indexing)) |
 | `before_message` | Before a user message enters the pipeline | server | PII redaction, input filtering |
 | `before_llm` | Just before the LLM call | server | Prompt inspection, external-agent proxy (stream) |
 | `after_llm` | After the LLM response, before it reaches the user | server | Toxicity blocking, citation enforcement, output rewriting |
@@ -86,7 +86,7 @@ Reference a Builder automation by `workspace_slug` + `automation_slug` instead o
 
 ### `client`: declarative browser policy (file gate)
 
-A `client` hook is evaluated **in the browser** against a file's extracted metadata, before any upload. No external call, no third-party JavaScript; see [The client-side file gate](#the-client-side-file-gate). For `client` targets `mode` is ignored (it is always a synchronous, in-browser check) and the only valid event is `before_upload`. Besides its `policy`, the target can limit the hook to some file types, select the sensitivity label of one tenant, and decide what happens to files the browser cannot read; see [Target fields](#target-fields).
+A `client` hook is a declarative policy evaluated against a file's extracted metadata. No external call, no third-party JavaScript. On `before_upload`, the browser evaluates it before any upload; see [The client-side file gate](#the-client-side-file-gate). On `after_file_parse`, accepted at the org and platform levels only, Knowledge evaluates the same policy when it indexes a document; see [File policies at indexing](#file-policies-at-indexing). For `client` targets `mode` is ignored, and these two are the only valid events. Besides its `policy`, the target can limit the hook to some file types, select the sensitivity label of one tenant, and decide what happens to files the browser cannot read; see [Target fields](#target-fields).
 
 ## Execution modes
 
@@ -126,7 +126,9 @@ The `content` object depends on the event:
 | `before_llm` | `messages` (full array bound for the LLM), `tools`, `model`, `context_id`, `task_id`, `agent_id` |
 | `after_llm` | `text` (the model's generated answer), `sources` (RAG citations, present only when the agent retrieved knowledge), `context_id`, `task_id`, `agent_id` |
 | `before_file_ingest` | `file_id`, `filename`, `mime_type`, `size`, `url`, `agent_id`, `conversation_id` |
-| `after_file_parse` | `file_id`, `vector_store_id`, `metadata`, `page_count`, `char_count`, `payload_mode`, and **either** `text` (when `payload_mode: "inline"`) **or** `signed_url` (when `payload_mode: "reference"`) |
+| `after_file_parse` | `file_id`, `vector_store_id`, `file` (`name`, `type` as declared, `size`), `metadata`, `page_count`, `char_count`, `payload_mode`, and **either** `text` (when `payload_mode: "inline"`) **or** `signed_url` (when `payload_mode: "reference"`) |
+
+In `content.file` of `after_file_parse`, `size` is the measured size of an uploaded file; for a file added by URL it is the size the caller declared, or `0`, and the first crawl of a web page has none.
 
 <Tip>
 For `after_file_parse`, large documents (over ~256&nbsp;KB of text) are sent **by reference**: `content.payload_mode` is `"reference"` and you get a `content.signed_url` to fetch instead of inline `content.text`. Handle both: a hook that only reads `content.text` will see nothing on large files.
@@ -212,7 +214,7 @@ An `after_llm` guard that enforces citations:
 | Field | Description | Default |
 |-------|-------------|---------|
 | `enabled` | Turn the hook on/off | `true` |
-| `on_error` | What happens if the hook call fails or times out: `allow` (fail-open) or `deny` (fail-closed) | `allow` |
+| `on_error` | What happens if the hook call fails or times out: `allow` (fail-open) or `deny` (fail-closed). For a `client` hook, what happens at indexing when its policy cannot be evaluated | `allow`; `deny` for a `client` hook |
 | `expose_reason` | Surface the hook's `reason` to the end user on a `deny` (otherwise a generic message) | `false` |
 | `rate_limit_per_min` | Max hook invocations per minute (per org, per hook) | `1000` |
 | `display_name` | Human-readable label in the UI (falls back to `id`) | - |
@@ -372,6 +374,21 @@ Each user sees the text in their interface language, else its base language (`fr
 
 A hook is misconfigured when its `policy` is not a list or holds a malformed rule (a `property` that is not a string, an unknown `operator`, an `on_fail` other than `allow` / `deny`, an `allowed` that is not a list), when an `applies_to` pattern has a `*` before its last character, or when its `mip_tenant_id` is not a string. It then refuses every file it targets, with a message saying the file policy is misconfigured; with a misplaced `*`, that is every file. A missing, `null` or empty `policy`, or `events` that is not a list holding `before_upload`, leaves the hook out instead. The agent editor and the Governance API reject all these hooks; the refusal covers the ones written another way, such as directly in the org settings.
 
+### Checks at save
+
+The browser runs `matches` patterns as JavaScript regular expressions, the server as [RE2](https://github.com/google/re2/wiki/Syntax), which runs in linear time. So that a policy gives the same verdict on both sides, the agent editor and the Governance API also refuse a `client` hook with:
+
+- a `matches` pattern longer than 1024 characters, or one RE2 or the browser cannot compile: a lookaround, a backreference, an inline flag such as `(?i)`;
+- a pattern token the two engines read differently: `\p`, `\P`, `\x{…}`, `\u{…}`, `\u` followed by 1 to 3 hexadecimal digits, `\Q…\E`, `\A`, `\z`, `\C`, `\a`, an octal escape (`\1` to `\7`), a count with a leading zero (`{02}`), a POSIX class (`[:digit:]`), half of a surrogate pair, or a character beyond U+FFFF inside `[...]` or before a quantifier;
+- `matches` patterns that weigh more than 1024 in total, which bounds the time they take on the server: 1 per character or group, 1/8 more per extra character inside `[...]`, `x{n,m}` counting `m` times `x`;
+- an `allowed` value that is not a string;
+- a `mip:label:*` property other than the six [label properties](#microsoft-purview--mip-sensitivity-labels), whatever the event;
+- when `events` lists `after_file_parse`, a `deny` rule on a property the server does not read (see [What the server reads](#what-the-server-reads)).
+
+The `400 VALIDATION_ERROR` gives the first problem in `error`; the Governance API also names the hook in `hook_id` and lists every problem in `errors`. A problem reads, for example, `rule 1: mip:label:Name does not exist, a sensitivity label rule reads mip:label:id, mip:label:name, …`. A hook saved before these checks keeps working in the browser, and is refused at its next save or import. At indexing, a hook with a `deny` rule that breaks one of them is misconfigured and refuses every document it covers.
+
+A few differences remain, on values rarely found in a classification marking: `\s` and `\S` match the non-breaking space, U+2028 and other Unicode spaces in the browser only; `.` matches one character beyond U+FFFF on the server, half of it in the browser; `[]a]` matches `]` or `a` on the server and nothing in the browser.
+
 ### Metadata namespaces
 
 The extractor flattens each file's metadata into namespaced keys you target with `property`:
@@ -395,14 +412,16 @@ MIP stores its label differently depending on the Office version and the file ty
 | Key | Value |
 |-----|-------|
 | `mip:label:id` | Label GUID, without braces (e.g. `f0445a89-d0ab-49cd-a6c6-1e21e5d4c192`) |
-| `mip:label:name` | Label name, when present (legacy properties only) |
+| `mip:label:name` | Label name, when present (`MSIP_Label_*` properties only) |
 | `mip:label:enabled` | `1` / `true` |
 | `mip:label:method` | `Standard` (auto/default) or `Privileged` (manually selected) |
 | `mip:label:siteId` | Microsoft Entra tenant GUID, without braces |
 | `mip:label:contentBits` | Marking bitmask (header/footer/watermark/encrypt), when present |
 | `mip:labels` | Every active label of the file, as a JSON array of the fields above (`id`, `siteId`, `method`, ...) |
 
-The `mip:label:*` keys describe the file's first active label. A hook with `mip_tenant_id` sees the label whose `siteId` is that tenant instead (case ignored); a file with no label from that tenant has no `mip:label:*` key for this hook, so it counts as unlabeled. Set it when documents can carry labels from several tenants, so that another tenant's label never satisfies your rules.
+The `mip:label:*` keys describe the file's first active label. When the document's `LabelInfo.xml` part holds an active label, the labels are the active ones it lists, in its order; otherwise, they are read from its `MSIP_Label_*` properties. A hook with `mip_tenant_id` sees the label whose `siteId` is that tenant instead (case ignored); a file with no label from that tenant has no `mip:label:*` key for this hook, so it counts as unlabeled. Set it when documents can carry labels from several tenants, so that another tenant's label never satisfies your rules. A deny-list (`not_in`) must set it: without it, a document labelled first by another tenant passes the rule whatever label your tenant set.
+
+Rules read only the six properties above (`mip:label:id`, `name`, `enabled`, `method`, `siteId`, `contentBits`); any other `mip:label:*` property is refused at save.
 
 A typical gate: only documents carrying one of the approved labels may be uploaded:
 
@@ -474,12 +493,58 @@ The chat surfaces apply the platform, org and agent hooks. The other surfaces, w
 The platform hooks are loaded from AI Governance once per page, as soon as an upload surface opens, and the org hooks come with the session the page loads: a hook added or changed at either level applies in a browser from its next page load. If AI Governance fails (a server or network error, no answer within 10 seconds, a malformed answer), the browser applies the platform hooks it last loaded, if that was less than 15 minutes ago. Otherwise, or if AI Governance refuses the request, every file is refused with a message saying file checks are unavailable. Either way, the next upload tries again. A `404` from AI Governance means no platform policy applies. When no hook is configured on the surface, files are still typed from their bytes, but their metadata is not read.
 
 <Warning>
-The client gate is a **fast-fail UX convenience, not an authoritative barrier**: it runs in the user's browser, and an upload made through the API, the SDK or an API key does not go through it. Always pair a classification policy with a **server-side** `before_file_ingest` hook (`target: http` or `workspace`) that re-checks the file, so the rule is enforced even if the browser is bypassed.
+The browser gate is a **fast-fail UX convenience, not an authoritative barrier**: it runs in the user's browser, and an upload made through the API, the SDK or an API key, or a document synced by a connector, does not go through it. To enforce an org or platform policy on every document Knowledge indexes, also list `after_file_parse` in its `events`; see [File policies at indexing](#file-policies-at-indexing). Uploads Knowledge does not index, such as Builder file imports and CSV imports, are checked by the browser only.
 </Warning>
+
+## File policies at indexing
+
+An org or platform `client` hook whose `events` list `after_file_parse` is also applied by Knowledge to every document it indexes: files uploaded from any surface or through the API, documents synced by connectors, crawled web pages and conversation attachments. It runs after the document is parsed, before any chunk is embedded, on the metadata the parser extracted, with the same rules as in the browser. In the [Governance API example](#governance-api), `"events": ["before_upload", "after_file_parse"]` applies the label allow-list to both. An agent hook cannot list `after_file_parse` with a `client` target.
+
+A document is checked against the platform hooks and those of the org that owns the knowledge base. When the user who added it belongs to another org, that org's `client` hooks apply too. At each level, hooks merge by `id` as described in [Org & platform hooks](#org--platform-hooks): an agent hook, or a hook given with the document when it was added, replaces an org or platform hook of the same `id` that is not `immutable`. Mark `immutable` every policy that must be enforced.
+
+<Tip>
+Without `applies_to`, a policy covers every document, web pages and plain text included: an `in` or `exists` rule on a classification property then refuses every page that has none. Limit a classification policy to the types that carry the marking.
+</Tip>
+
+### What the server reads
+
+A `deny` rule of a hook listing `after_file_parse` may read only these properties, named as in the browser; any other is [refused at save](#checks-at-save):
+
+- `file.name`, `file.type`, `file.size`;
+- `custom.*`;
+- the six `mip:label:*` [label properties](#microsoft-purview--mip-sensitivity-labels);
+- `bj:label:*`.
+
+The server reads them as the browser does, with these differences:
+
+- `file.type` of a PDF or an Office document declared as plain text, JSON, HTML, `application/octet-stream` or without a type is read from its bytes. Unlike in the browser, which types every file from its bytes, a file declared as another document format, such as Markdown, CSV or XML, may keep its declared type. A web page served without a type is `text/html`.
+- `file.size` is the measured size of an uploaded file. For a file added by URL, it is the size the caller declared, or `0`, so a rule on `file.size` cannot hold such a file back.
+- `file.readable` is never `"false"`. Images, audio and video, which the AI parser reads, carry no metadata: a hook that covers them and reads more than `file.*` refuses them before they reach the model, unless it sets `on_unreadable: "allow"`.
+- A document Knowledge decrypted carries the label of its licence.
+- `matches` patterns run under RE2; see [Checks at save](#checks-at-save).
+
+### When a document is refused
+
+A refused document fails with `last_error.code: HookRejected`, the hook `id` in `rejected_by`, and the rule's `message` as its public reason. A document is indexed for no particular user, so a per-locale `message` is recorded in `en`, else in the first language given. Its vectors are removed from the knowledge base, on a refresh too: a document whose label changes to one a policy refuses leaves search when it is next synced or crawled.
+
+Policies apply as documents are indexed. A document that does not change is not checked again: after adding or tightening a policy, reindex the knowledge bases it must cover.
+
+When a `client` hook cannot be evaluated, its `on_error` applies, `deny` by default: the document is refused, and an indexed one leaves search at its refresh. Set `on_error: "allow"` to favor availability over enforcement.
+
+### When AI Governance does not answer
+
+Knowledge reads the policies from AI Governance at each indexing. When it gets no answer:
+
+- a new document fails with `HOOK_RESOLUTION_UNAVAILABLE`. Once AI Governance answers, it is indexed again by a pass that runs every 15 minutes, or by the next attempts of the synchronization for a connector document. A conversation attachment is not: attach the file again.
+- a refreshed document stays searchable on its previous content, with `last_refresh_error.retryable` set to `true`, and is indexed again the same way.
+
+On a self-hosted platform, `client_hooks_resolution_on_error: allow` in the configuration of the `storage` workspace indexes documents with the policies that could be read instead, possibly none.
+
+Each decision emits a `hook.invoked` event with `hook_id`, `decision`, `cause` (`verdict`, `unreadable`, `misconfigured`, `hook_timeout`, `hook_error`, `resolution_unavailable`), the rule's `property`, the hook's org (`orgSlug`), the knowledge base's org (`vector_store_orgSlug`), `file_id` and `vector_store_id`. An outage is traced under the knowledge base's org only.
 
 ## Org & platform hooks
 
-Hooks defined at the **org** or **platform** level apply to every agent in scope; their `client` hooks also apply to the uploads made outside an agent (see [Where the gate runs](#where-the-gate-runs)). Each level is stored and written in its own place:
+Hooks defined at the **org** or **platform** level apply to every agent in scope; their `client` hooks also apply to the uploads made outside an agent (see [Where the gate runs](#where-the-gate-runs)) and, with `after_file_parse`, to the documents Knowledge indexes (see [File policies at indexing](#file-policies-at-indexing)). Each level is stored and written in its own place:
 
 | Hooks | Stored in | Written by |
 |-------|-----------|------------|
@@ -505,7 +570,7 @@ https://api.<domain>/v2/workspaces/slug:ai-governance-v2/webhooks/<endpoint>
 | `v1/orgs/{orgSlug}/hooks` | `GET`, `PUT` | An org role with `ai-governance-v2:hooks:read` (`GET`) or `ai-governance-v2:hooks:write` (`PUT`), which Owner and Admin have. `{orgSlug}` must be the org of the caller's session. | The org's `client` hooks |
 | `v1/hooks/client` | `GET` | Any signed-in user, and the anonymous sessions of an org that allows anonymous access | The platform hooks the browser applies |
 
-`GET` answers `{ "hooks": [...] }`. `PUT` takes the same body and replaces the whole list of its level; send `"hooks": []` to remove every hook. Each hook must have a `client` target and is validated with the same rules as an agent hook, except that `immutable` is allowed and the `id` takes 1 to 64 letters, digits, `_` or `-`. On the org endpoint, `GET` returns and `PUT` replaces the `client` hooks only: the org's `http` / `workspace` hooks are kept as they are, and a hook that reuses one of their `id`s is refused, as is a hook that reuses the `id` of an `immutable` platform hook.
+`GET` answers `{ "hooks": [...] }`. `PUT` takes the same body and replaces the whole list of its level; send `"hooks": []` to remove every hook. Each hook must have a `client` target and is validated with the same rules as an agent hook, except that `immutable` and the `after_file_parse` event are allowed and the `id` takes 1 to 64 letters, digits, `_` or `-`. On the org endpoint, `GET` returns and `PUT` replaces the `client` hooks only: the org's `http` / `workspace` hooks are kept as they are, and a hook that reuses one of their `id`s is refused, as is a hook that reuses the `id` of an `immutable` platform hook.
 
 For example, to admit PDF and Office documents into the `acme-corp` org only when they carry one of its tenant's approved labels, `PUT` this body to `v1/orgs/acme-corp/hooks`:
 
@@ -556,8 +621,9 @@ Most errors carry a `code`:
 | `401` | `UNAUTHORIZED` | No authentication |
 | `403` | `FORBIDDEN` | Missing role or permission, or `{orgSlug}` is not the org of the session |
 | `403` | `ANONYMOUS_NOT_ALLOWED` | `v1/hooks/client`: an anonymous session outside an org that allows anonymous access |
+| `403` | `TRUSTED_WORKSPACE_REQUIRED` | `v1/hooks/client`: `event` other than `before_upload`, or `org_slug`, from a caller that is not a trusted workspace |
 | `405` | `METHOD_NOT_ALLOWED` | Platform and org endpoints: a method other than `GET` or `PUT` |
-| `502` | `ORG_READ_FAILED`, `ORG_UPDATE_FAILED` | Org endpoint: the org could not be read (nothing is saved) or saved |
+| `502` | `ORG_READ_FAILED`, `ORG_UPDATE_FAILED` | Org endpoint: the org could not be read (nothing is saved) or saved. `v1/hooks/client` with `org_slug`: the org could not be read |
 | `502` | `PLATFORM_HOOKS_SAVE_FAILED` | Platform endpoint: the hooks could not be stored |
 | `503` | `HOOK_VALIDATION_UNAVAILABLE` | Validation failed to run; nothing is saved |
 
@@ -566,13 +632,14 @@ Keep in mind:
 - Both levels accept `client` targets only. The org's `http` / `workspace` hooks are written by the org Owner in the org settings (`PATCH /v2/orgs/{orgSlug}`). That call replaces the whole `settings` object: start from a fresh read so the `client` hooks are kept. The org endpoint rewrites the whole `settings` object too, with no concurrency check: a settings change saved by someone else between its read and its write is lost.
 - Every write emits a `hooks.updated` event in the AI Governance workspace, with `scope` (`platform` or `org`), `org_slug` (org writes only), `updated_by` and `hook_ids`, never the rules. AI Governance saves the org settings with its own platform admin token, so the org audit log attributes an org write to that token's user, not to the caller; the caller is recorded only in the event's `updated_by`.
 - `v1/hooks/client` returns the platform `client` hooks that are enabled or `immutable`, listen to `before_upload` and have a policy, reduced to the fields the gate reads. Org hooks reach the browser with the user's session. Upload policies are therefore not secret: any signed-in user, and any anonymous session of an org that allows anonymous access, can read the platform ones, and any org member the org ones.
+- Knowledge reads the `after_file_parse` hooks, platform and org, from the same endpoint as a trusted workspace, passing `event` and `org_slug`.
 
 ## Limits
 
 - Up to **10** hooks per agent, and per list written through the Governance API.
 - Unique `id` per hook, of 1 to 64 letters, digits, `_` or `-` at the org and platform levels; each hook must declare at least one event.
 - `display_name`: at most 256 characters.
-- `client` targets: 1 to 32 rules; per rule, a `property` of at most 128 characters, a `message` of at most 1024, and an `allowed` list of at most 256 values and 65536 characters once serialized as JSON.
+- `client` targets: 1 to 32 rules; per rule, a `property` of at most 128 characters, a `message` of at most 1024, and an `allowed` list of at most 256 values and 65536 characters once serialized as JSON; `matches` patterns of at most 1024 characters, weighing at most 1024 per hook (see [Checks at save](#checks-at-save)).
 - Default rate limit: **1000** invocations/minute per hook.
 - `http` targets must use **`https://`** and may not point at internal/private addresses.
 
