@@ -1,0 +1,157 @@
+---
+title: "Org Policies Module"
+description: "Read the effective policy of an organization from an automation: platform defaults, plan values, organization settings and exceptions"
+---
+
+Runtime modules are the built-in capabilities you call from automations, and the **org-policies** module reads organization policies. A policy is a document a product defines (`<product>/<name>`, for example `llm-gateway/quotas`) and that several layers fill:
+
+1. the **platform** document, with its merge rules;
+2. the platform entry of the organization's **plan** (`plan:<plan>`), then the platform entry of the organization (`org:<slug>`);
+3. the **organization** document;
+4. the organization **entries** of the subject: its role (`role:<slug>`), its groups in the alphabetical order of their slugs (`group:<slug>`), then the user (`user:<id>`).
+
+Each layer overrides the previous one field by field, then the platform merge rules apply (`locked`, `ceiling`, `floor`, `subset`, `union`). Expired entries are ignored. Policies and entries are written through the API (`/v2/orgs/{orgSlug}/policies`); the module only reads them.
+
+## get: the effective policy
+
+```yaml
+- run:
+    module: org-policies
+    function: get
+    parameters:
+      name: quotas
+    output: policy
+- set:
+    name: limit
+    value: '{{policy.effective.limit}}'
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | Policy name |
+| `product` | string | no | Policy product. Defaults to the slug of the workspace running the automation |
+| `org` | string | no | Organization slug. Defaults to the organization of the session |
+| `subject` | string | no | `org` for the organization level, without entries; `user:<id>` for another user. Defaults to the user of the run |
+
+Returns:
+
+| Field | Description |
+|---|---|
+| `effective` | The effective policy |
+| `sources` | For each field path, the level that set it: `platform`, `plan`, `orgOverride` (the platform entry of the organization), `org`, or an entry key (`role:maker`, `group:sales`, `user:<id>`) |
+| `overridden` | Values the platform rules set aside, with the `rule` and the value `applied` instead: an organization value above a lowered ceiling, an element removed from a `subset`… |
+| `merge` | The platform merge rules (`mode`, `fields`), or `null` |
+| `constraints` | For each field a platform rule covers, its bound: `{ rule, value, source }` (the locked value, the ceiling, the allowed list…, and the level setting it: `platform`, `plan` or `orgOverride`). A field locked without a platform value has no `value`; in `protected` mode, every field of the platform base appears as `locked`. Useful to show a limit, or grey a locked field |
+| `version` | Version of the organization document, `0` when it does not exist |
+
+A policy that exists nowhere returns `effective: {}` and `version: 0`, without error.
+
+## getEntry: one entry
+
+```yaml
+- run:
+    module: org-policies
+    function: getEntry
+    parameters:
+      name: quotas
+      key: 'user:{{targetUserId}}'
+    output: entry
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | Policy name |
+| `key` | string | yes | Entry key: `role:<slug>`, `group:<slug>`, `user:<id>` |
+| `product` | string | no | Defaults to the slug of the workspace running |
+| `org` | string | no | Defaults to the organization of the session |
+
+Returns `{ key, value, expiresAt, reason, version }`, or `null` when the entry does not exist. A user reading their own entry gets it without `reason`, as in the API. An expired entry is returned as is: compare `expiresAt` yourself.
+
+## listEntries: one page of entries
+
+```yaml
+- run:
+    module: org-policies
+    function: listEntries
+    parameters:
+      name: quotas
+      prefix: 'group:'
+      limit: 100
+    output: page
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | Policy name |
+| `product` | string | no | Defaults to the slug of the workspace running |
+| `org` | string | no | Defaults to the organization of the session |
+| `prefix` | string | no | Only the keys starting with it |
+| `cursor` | string | no | `nextCursor` of the previous page |
+| `limit` | number | no | Entries per page, 50 by default, 100 at most |
+
+Returns `{ entries, nextCursor }` (the API names the list `results`), entries sorted by key. `nextCursor` is `null` on the last page.
+
+## Who reads what
+
+The workspace running the automation and the user of the run are read by the platform, never taken from the parameters.
+
+| Function | Allowed when |
+|---|---|
+| `get` for the user of the run, or `subject: org` | The user (or the org API key) belongs to the organization read |
+| `get` for another `subject` | The workspace running **is the product** (its slug equals `product`), or the user has `<product>:<name>:read` or `:write` (or `<product>:<name>:*`, `<product>:*`, `orgs:policies:read`, `orgs:policies:manage`, `*`), as in the API |
+| `getEntry` | Same as above, or the key is the user's own entry (`user:<their id>`, then without `reason`) |
+| `listEntries` | The workspace running is the product, or the user has one of the permissions above |
+
+So a product's own workspace (the LLM Gateway, for example) resolves the exceptions of any user of the organization, while its users cannot read each other's entries.
+
+`org` can name another organization of the user. An organization the user does not belong to is refused, with one exception: a workspace the instance lists in `PRIVILEGED_WORKSPACES` with `orgPolicies.read` reads the effective policy (`get` only) of the policies listed there, in any organization, even in a run without session:
+
+```json
+{ "storage": { "orgPolicies": { "read": ["storage/files", "llm-gateway/*"] } } }
+```
+
+An organization cannot grant this to itself: it exists only in the instance configuration.
+
+### Runs without session
+
+- **Triggered by an event**: the run keeps the organization, role and groups of whoever emitted the event, and reads like the original request.
+- **Schedules**: a scheduled run has no organization and no user. Only a privileged workspace can read, passing `org`.
+- **Agents** running under their service account read the organization of their token.
+
+## Errors
+
+Errors carry a code in `details.code`, so the automation can choose its fallback:
+
+| Code | When |
+|---|---|
+| `ORG_POLICY_FORBIDDEN` | Not a member of the organization read, no right on the entries asked for, or `subject` is not a member |
+| `ORG_POLICY_UNAVAILABLE` | The API cannot be reached and nothing is in cache, or the membership of the user read cannot be checked |
+| `ORG_POLICY_INVALID` | Missing or malformed parameter (`name`, `product`, `subject`, `key`) |
+
+```yaml
+- run:
+    module: org-policies
+    function: get
+    parameters:
+      name: quotas
+    onError: continue
+    output: policy
+- conditions:
+    '{{policy.details.code}} == "ORG_POLICY_UNAVAILABLE"':
+      - set:
+          name: limit
+          value: 100 # the product's own default
+    default:
+      - set:
+          name: limit
+          value: '{{policy.effective.limit}}'
+```
+
+## Cache and delays
+
+The runtime keeps the organization level of a policy, and the entries each subject needs (its role, groups and user, one key at a time, a missing one remembered as missing), in memory (60 s) and in Redis (5 min, pushed back while the value is read, at most 1 h after it was read from the API). It drops them as soon as a policy, an entry, the platform layer or the organization (its plan) changes. A change is therefore seen by the next read, a few hundred milliseconds after the write. When the API is unreachable, the last copy known by the runtime is served, even past its delay.
+
+| Variable | Default | Description |
+|---|---|---|
+| `ORG_POLICIES_CACHE_TTL` | `300` | Redis delay, in seconds |
+| `ORG_POLICIES_MEMORY_MAX_BYTES` | `33554432` (32 MB) | Memory budget of each runtime worker for the policies, the least recently read going first |
