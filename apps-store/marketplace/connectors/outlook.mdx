@@ -60,6 +60,7 @@ This connector is used by four different roles. Jump to the section that matches
   - Contacts: `Contacts.ReadWrite`
   - Sign-in / identity: `User.Read`, `openid`, `profile`, `offline_access`
 - For the **application (client-credentials)** mode instead, grant the equivalent **application** permissions and have a Global Administrator grant admin consent.
+- To reach a **shared mailbox**, see [Shared mailboxes](#shared-mailboxes): it needs extra permissions and mailbox rights in Exchange.
 
 The OAuth scopes requested by default are:
 
@@ -322,7 +323,7 @@ https://graph.microsoft.com/User.Read
     | Parameter | Required | Description |
     |-----------|----------|-------------|
     | `action` | Yes | One of `list`, `get`, `create`, `update`, `delete`, `send`, `sendDraft`, `reply`, `replyAll`, `forward`, `createReply`, `createReplyAll`, `createForward`, `move`, `listAttachments`, `getAttachment`, `attachToChat`. `reply`, `replyAll` and `forward` send immediately; `createReply`, `createReplyAll` and `createForward` take the same `body` but only create the draft in the message's thread. |
-    | `userId` | No | Target mailbox; omit for the signed-in user (`me`). |
+    | `userId` | No | Target mailbox; omit for the signed-in user (`me`). For a shared mailbox, see [Shared mailboxes](#shared-mailboxes). |
     | `messageId` | For get/update/delete/send actions on a message | Message id. |
     | `attachmentId` | For getAttachment/attachToChat | Attachment id (from `listAttachments`). `listAttachments` and `getAttachment` return metadata only, without the binary `contentBytes`. |
     | `chatAttachments` | No (send only) | File names of files the user uploaded in the current chat message, to attach to the mail (for example `["report.pdf"]`). If a listed file cannot be attached (not uploaded in this message, over 3 MB, more than 10 files), the mail is not sent and the error names the file. Requires `attachment_urls` in the capability *Scope*. |
@@ -698,6 +699,109 @@ https://graph.microsoft.com/User.Read
     **A scheduled sync keeps running after a right was revoked**: the role check runs on the interactive paths only. A scheduled run is authorized as the platform's synchronization workspace — delete the connection to stop it for certain.
   </Tab>
 </Tabs>
+
+---
+
+## Shared mailboxes
+
+An agent or an automation reaches a shared mailbox (`support@`, `invoices@`…) by passing its address as `userId`: the connector then calls Microsoft Graph on `/users/<address>/…` instead of `/me/…`. Every tool accepts `userId`: mail, mail folders, calendars, events and contacts. What Microsoft requires before it answers depends on the identity behind the call. Pick one of the two setups below.
+
+| | Per-user (`oauthCentral` or `oauth`) | Application (`clientCredentials`) |
+|---|---|---|
+| Who reads the mailbox | Each user, with their own Microsoft account | The Entra application, without any sign-in |
+| Who can see its content through the agent | Only the users Exchange already lets into the shared mailbox | Every user of every agent allowed on the connector |
+| Microsoft side | `.Shared` delegated permissions, plus mailbox rights for each user in Exchange | Application permissions with admin consent, limited to the shared mailbox in Exchange |
+| Best for | Assistants used by the members of a team mailbox | Back-office processing and knowledge base sync of a functional mailbox |
+
+### Option 1: per-user access (recommended)
+
+Each user acts on the shared mailbox with their own rights, so the agent never shows a message that the user could not open in Outlook.
+
+<Steps>
+  <Step title="Give users access to the shared mailbox in Exchange">
+    In the [Exchange admin center](https://admin.exchange.microsoft.com) → **Recipients > Mailboxes**, open the shared mailbox, then **Mailbox delegation**: add the users under **Read and manage (Full Access)**. To let the agent send mail from the shared address, add them under **Send as** too. The same can be done in PowerShell:
+
+    ```powershell
+    Add-MailboxPermission -Identity support@contoso.com -User alice@contoso.com -AccessRights FullAccess -AutoMapping $false
+    Add-RecipientPermission -Identity support@contoso.com -Trustee alice@contoso.com -AccessRights SendAs
+    ```
+
+    Exchange can take up to an hour to apply a new permission.
+  </Step>
+  <Step title="Add the shared-mailbox permissions">
+    Microsoft Graph only opens another person's or a shared mailbox to a delegated token that carries the `.Shared` permissions. In the connector's configuration app, add the ones you need to the **Scopes** field, next to the existing ones:
+
+    | Need | Permission |
+    |---|---|
+    | Read mail | `https://graph.microsoft.com/Mail.Read.Shared` |
+    | Create drafts, move, update or delete mail | `https://graph.microsoft.com/Mail.ReadWrite.Shared` |
+    | Send, reply or forward from the shared address | `https://graph.microsoft.com/Mail.Send.Shared` |
+    | Shared calendar | `https://graph.microsoft.com/Calendars.Read.Shared` or `Calendars.ReadWrite.Shared` |
+
+    For example, to read and answer from a shared mailbox with the default permissions kept:
+
+    ```text
+    offline_access openid profile https://graph.microsoft.com/User.Read https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite https://graph.microsoft.com/Mail.ReadWrite.Shared https://graph.microsoft.com/Mail.Send.Shared
+    ```
+
+    With your own Entra application (`oauth`), also add these **delegated** Microsoft Graph permissions to it under **API permissions**.
+  </Step>
+  <Step title="Consent, then reconnect">
+    If your tenant does not let users consent to applications on their own, a Microsoft Entra administrator grants the new permissions once for the organization: on your own application, with **Grant admin consent** under **API permissions**; with the central client, by ticking **Consent on behalf of your organization** when signing in through the connector. Then each user clicks **Disconnect** and **Connect** again in the configuration app or the agent: a connection made before the change does not carry the new permissions.
+  </Step>
+  <Step title="Tell the agent which mailbox to use">
+    The agent only targets the shared mailbox when it passes `userId`. Name the mailbox in the agent's system prompt, for example:
+
+    ```text
+    Requests about the support mailbox concern the shared mailbox support@contoso.com: pass "userId": "support@contoso.com" on every Outlook tool call about it, including sends and replies. Without userId, the tools act on the user's own mailbox.
+    ```
+  </Step>
+  <Step title="Check">
+    Ask the agent to list the five latest messages of the shared mailbox. A `403` or `404` error means that this user has no **Full Access** on the mailbox in Exchange, or that their connection lacks the `.Shared` permissions.
+  </Step>
+</Steps>
+
+### Option 2: application access (`clientCredentials`)
+
+The connector reads the shared mailbox as an Entra application, with no user signing in. Microsoft Graph application permissions open **every mailbox of the tenant** unless Exchange limits them, so the last step below is not optional.
+
+<Steps>
+  <Step title="Register the application">
+    In [Microsoft Entra ID](https://entra.microsoft.com) → **App registrations**, register an application and create a client secret (or a certificate, see *Certificate instead of a client secret*). Note its **Application (client) ID** and **Directory (tenant) ID**, and, under **Enterprise applications**, the **Object ID** of its service principal.
+  </Step>
+  <Step title="Grant the Microsoft Graph application permissions">
+    Under **API permissions**, add the **application** permissions you need (`Mail.Read`, `Mail.ReadWrite`, `Mail.Send`, `Calendars.Read`…), then click **Grant admin consent**.
+  </Step>
+  <Step title="Limit the application to the shared mailbox in Exchange">
+    Put the shared mailbox in a mail-enabled security group, then restrict the application to that group with an [application access policy](https://learn.microsoft.com/en-us/graph/auth-limit-mailbox-access), in Exchange Online PowerShell:
+
+    ```powershell
+    New-ApplicationAccessPolicy -AppId <application-client-id> -PolicyScopeGroupId prisme-mailboxes@contoso.com -AccessRight RestrictAccess -Description "Prisme.ai Outlook connector"
+    Test-ApplicationAccessPolicy -AppId <application-client-id> -Identity support@contoso.com   # Granted
+    Test-ApplicationAccessPolicy -AppId <application-client-id> -Identity alice@contoso.com     # Denied
+    ```
+
+    Microsoft now recommends [RBAC for Applications](https://learn.microsoft.com/en-us/exchange/permissions-exo/application-rbac) instead. There, the Graph permissions are **not** granted in Entra (an Entra grant would still cover every mailbox, as both add up): Exchange role assignments limited to a management scope grant them:
+
+    ```powershell
+    New-ServicePrincipal -AppId <application-client-id> -ObjectId <service-principal-object-id> -DisplayName "Prisme.ai Outlook"
+    New-ManagementScope -Name "Prisme.ai mailboxes" -RecipientRestrictionFilter "PrimarySmtpAddress -eq 'support@contoso.com'"
+    New-ManagementRoleAssignment -App <application-client-id> -Role "Application Mail.ReadWrite" -CustomResourceScope "Prisme.ai mailboxes"
+    New-ManagementRoleAssignment -App <application-client-id> -Role "Application Mail.Send" -CustomResourceScope "Prisme.ai mailboxes"
+    Test-ServicePrincipalAuthorization -Identity <application-client-id> -Resource support@contoso.com
+    ```
+  </Step>
+  <Step title="Configure the connector">
+    In the connector's configuration app, choose the `clientCredentials` mode and enter the client ID, the secret and the tenant. To sync the mailbox into a knowledge base, also set **Knowledge-sync** `mailbox` to the shared address (see the *Knowledge base (sync)* tab).
+  </Step>
+  <Step title="Tell the agent which mailbox to use, then check">
+    An application has no mailbox of its own: every tool call must pass `userId`, or Microsoft Graph refuses it. Name the shared mailbox in the agent's system prompt as in option 1, and keep the **Authorized agents** allowlist to the agents meant to read it. Then ask the agent to list the five latest messages of the shared mailbox.
+  </Step>
+</Steps>
+
+<Warning>
+  In application mode, anyone who can use an authorized agent reads the shared mailbox through it, whatever their own rights in Exchange. Choose option 1 when users must only see what Outlook already shows them.
+</Warning>
 
 ---
 
