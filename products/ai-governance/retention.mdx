@@ -20,11 +20,11 @@ You can set an independent retention period, in days, for each of four categorie
 | Category | What it covers |
 |----------|----------------|
 | **Conversations** | Chat threads between users and agents |
-| **Documents** | Documents ingested into agent knowledge |
+| **Documents** | Files that users attach in the agent's conversations. Documents in knowledge bases are not covered |
 | **Tasks** | Agent task records |
 | **Artifacts** | Files and outputs produced by agents |
 
-Each field takes a number of days. Leaving a field empty means no org-level value is set for that category, so resolution falls back to the platform default (shown as a placeholder in the field).
+Each field takes a number of days. Leaving a field empty means no org-level value is set for that category, so resolution falls back to the platform default (shown as a placeholder in the field). The platform default is **180 days** for each category, set by `retention_defaults` in the Agent Factory workspace configuration.
 
 ## The plan cap
 
@@ -36,7 +36,7 @@ The effective retention applied to any given piece of data is resolved through t
 
 1. **Platform default** : the baseline set by the platform, used when neither the org nor the agent specifies a value.
 2. **Organization** : the value you set here in the Retention tab. It overrides the platform default for every agent in the org.
-3. **Agent override** : a per-agent value that overrides the org value for that agent only.
+3. **Agent override** : a per-agent value that overrides the org value for that agent only. From the agent's settings, it can only shorten the period: a value above the org value, or above the platform default when the org sets none, is refused.
 
 The most specific stage that has a value wins. A category with no org value and no agent override falls back to the platform default.
 
@@ -52,8 +52,54 @@ Per-agent retention overrides are **not** set here. They are configured in the *
 4. Click **Save**.
 
 <Info>
-Retention is enforced by the agent-factory backend. Changes apply to the whole organization and take effect for data purged after the policy is saved.
+Retention is enforced by the agent-factory backend. Changes apply to the whole organization and take effect for data purged after the policy is saved. Each run computes its cutoff dates from the policy in force at that time, so a new period also applies to data that already exists: after you lower a period, the next run deletes everything older than the new value.
 </Info>
+
+## How the purge runs
+
+The purge runs every night at 04:00 UTC (schedule `0 4 * * *`). It goes through every agent of the platform, resolves that agent's retention policy as described in [Three-stage resolution](#three-stage-resolution), and deletes the data older than each category's period.
+
+The date that a category's period counts from, and what the purge deletes with it, are as follows:
+
+| Category | Expires after | What the purge deletes |
+|----------|---------------|------------------------|
+| **Conversations** | The last update of the conversation | The conversation, its tasks, its artifacts with their versions, its shares, and the files attached in it (up to 100 per conversation; the others expire under **Documents**) |
+| **Documents** | The last update of the file | Each file attached in the agent's conversations: its chunks in the vector store, its crawler page, its document entry, and its file bytes |
+| **Tasks** | The last update of the task | The agent's task records |
+| **Artifacts** | The last edit of the artifact | The artifact, its versions and its shares |
+
+The file bytes of a deleted document are kept when another document still uses them, or when the platform does not record the document's owner as their uploader (for example, a file uploaded with an organization API key).
+
+Each run handles at most, per agent:
+
+- 5,000 conversations and 5,000 artifacts (10 batches of 500).
+- 10,000 documents (100 pages of 100).
+
+What is left over is deleted by the following runs. Expired tasks have no per-run limit.
+
+<Note>
+The nightly run deletes all expired conversation files since v27.11.2: see [What's New](/get-started/whats-new). On earlier versions, conversation files can stay in place after their retention period.
+</Note>
+
+### Check a run
+
+When a run deletes at least one conversation, artifact, task or document, it emits an `admin.purge.completed` event in the activity of the Agent Factory workspace. A run that deletes nothing emits no event. The event payload carries these counters:
+
+| Field | Content |
+|-------|---------|
+| `agents_processed` | Agents whose policy was applied |
+| `conversations_deleted` | Conversations deleted |
+| `artifacts_deleted` | Artifacts deleted, outside the conversations deleted |
+| `tasks_deleted` | Task records deleted, outside the conversations deleted |
+| `documents_deleted` | Conversation files deleted under the **Documents** period |
+| `storage_files_deleted` | Files deleted with their conversation |
+| `error_count` | Errors met during the run. An item that was not deleted is tried again at the next run |
+
+## What the purge does not delete
+
+- **Documents in knowledge bases.** The purge only deletes files attached in conversations. A document added to a knowledge base stays until you delete it or delete its knowledge base.
+- **The conversation knowledge base of an agent.** The purge deletes the files it holds, but not the knowledge base itself, so its index remains. See [Shard accounting](/self-hosting/databases/elasticsearch#shard-accounting) for when its shards are freed.
+- **Activity events.** Events have their own retention, set by the platform operator: see [Event retention and cleanup](/self-hosting/kubernetes/configuration#event-retention-and-cleanup).
 
 ## Next steps
 
