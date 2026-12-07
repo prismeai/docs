@@ -12,7 +12,7 @@ Runtime modules are the built-in capabilities you call from automations, and the
 3. the **organization** document;
 4. the organization **entries** of the subject: its role (`role:<slug>`), its groups in the alphabetical order of their slugs (`group:<slug>`), then the user (`user:<id>`).
 
-Each layer overrides the previous one field by field, then the platform merge rules apply (`locked`, `ceiling`, `floor`, `subset`, `union`). Expired entries are ignored. Policies and entries are written through the API (`/v2/orgs/{orgSlug}/policies`). The module only reads them, and counts the [quotas](#quotas-consumequota-and-getquota) they define.
+Each layer overrides the previous one field by field, then the platform merge rules apply (`locked`, `ceiling`, `floor`, `subset`, `union`). Expired entries are ignored. Policies and entries are written through the API (`/v2/orgs/{orgSlug}/policies`). The module reads them, counts the [quotas](#quotas-consumequota-and-getquota) they define, and lets a product [seed its platform policy](#seedplatformpolicy-the-platform-policy-of-a-product) when it is installed.
 
 ## get: the effective policy
 
@@ -308,7 +308,7 @@ They answer the same bodies as `listQuotaSubjects` and `quotaSummary` above.
 
 ### Declaring the quotas of a product
 
-`/v2/me/quotas` lists the quotas a **platform policy declares**, in a `quotas` field of its envelope (beside `merge` and `validator`, not in the document). The product declares them when it sets up its platform policy:
+`/v2/me/quotas` lists the quotas a **platform policy declares**, in a `quotas` field of its envelope (beside `merge` and `validator`, not in the document). The product declares them when it sets up its platform policy, with [`seedPlatformPolicy`](#seedplatformpolicy-the-platform-policy-of-a-product) at its import, or a super admin through the API:
 
 ```bash
 curl -X PUT -H "Authorization: Bearer $SUPER_ADMIN_TOKEN" -H "If-Match: 0" \
@@ -346,15 +346,64 @@ Counters live in the runtime's rate-limit Redis (`RATE_LIMITS_STORAGE_*`, the co
 This Redis must run with `maxmemory-policy noeviction`: a Redis evicting keys under memory pressure resets quota counters in silence. The runtime logs a warning at startup when it reads another policy.
 </Warning>
 
+## seedPlatformPolicy: the platform policy of a product
+
+A product creates and updates its own platform policy (its defaults, merge rules, declared quotas and validator) from its DSUL, so that every instance where it is installed has it, without a super admin writing it by hand. Call it when the workspace is imported, for example from an automation triggered by `workspaces.imported`:
+
+```yaml
+- run:
+    module: org-policies
+    function: seedPlatformPolicy
+    parameters:
+      name: quotas
+      document:
+        user_budget:
+          enabled: false
+          limit: 50000000
+          unit: micro_usd
+          period: { type: month, tz: UTC }
+      merge: { mode: default, fields: { user_budget.period: locked } }
+      quotas: [user_budget]
+      validator: { workspaceSlug: llm-gateway }
+    output: seed
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | Policy name. The product is always the slug of the workspace running: a workspace seeds only its own policies |
+| `document` | object | yes | The platform document: the product's defaults |
+| `merge` | object | no | Platform merge rules (`mode`, `fields`) |
+| `quotas` | string[] | no | Quotas the policy declares, listed by `/v2/me/quotas` |
+| `validator` | object | no | `{ workspaceSlug, automationSlug? }`, which must be the workspace running. None by default: declare it once its `org-policy-validate` automation exists, otherwise every organization write of the policy answers 503 |
+
+Returns `{ action, version }`, `action` being:
+
+| Action | When |
+|---|---|
+| `created` | The platform policy did not exist |
+| `updated` | The parameters differ from the policy, which only seeds ever wrote |
+| `unchanged` | The parameters match the policy: nothing is written, no event is emitted |
+| `skipped` | Someone else (a super admin) wrote the policy last: it is left as is |
+
+A platform policy a super admin edited is **never overwritten** by a later version of the product. To give it back to the product, a super admin deletes it (`DELETE /v2/orgs/platform/policies/<product>/<name>`): the next seed creates it again. Every write is conditioned on the version read, so two runtime pods seeding at once create the policy once.
+
+Only a workspace the instance lists in `PRIVILEGED_WORKSPACES` with `orgPolicies.seed` can seed, and only the policies listed there; any other answers `ORG_POLICY_FORBIDDEN`:
+
+```json
+{ "llm-gateway": { "orgPolicies": { "seed": ["llm-gateway/quotas"] } } }
+```
+
+`<product>/*` allows every policy of the product. The default value of `PRIVILEGED_WORKSPACES` already holds this entry for `llm-gateway`; an instance that sets the variable adds it to its own value. A malformed `document`, `merge`, `quotas` or `validator` answers `ORG_POLICY_INVALID`, with the path the API refused; an unreachable API answers `ORG_POLICY_UNAVAILABLE`, so a later import can seed again.
+
 ## Errors
 
 Errors carry a code in `details.code`, so the automation can choose its fallback:
 
 | Code | When |
 |---|---|
-| `ORG_POLICY_FORBIDDEN` | Not a member of the organization read, no right on the entries asked for, or `subject` is not a member |
+| `ORG_POLICY_FORBIDDEN` | Not a member of the organization read, no right on the entries asked for, `subject` is not a member, or `seedPlatformPolicy` from a workspace without `orgPolicies.seed` for that policy |
 | `ORG_POLICY_UNAVAILABLE` | The API cannot be reached and nothing is in cache, or the membership of the user read cannot be checked |
-| `ORG_POLICY_INVALID` | Missing or malformed parameter (`name`, `product`, `subject`, `key`) |
+| `ORG_POLICY_INVALID` | Missing or malformed parameter (`name`, `product`, `subject`, `key`), or a platform policy `seedPlatformPolicy` cannot write (the message gives the path) |
 | `ORG_QUOTA_INVALID` | Quotas: `limit`, `order`, `cursor` or `period` malformed, `consume` is not an integer, the subject is malformed (`agent:` subjects are not supported yet), or the effective quota is invalid (the message gives the path) |
 | `ORG_QUOTA_NOT_RANKED` | Quotas: a ranking or a summary of a quota counted by `window` or without period |
 | `ORG_QUOTA_UNAVAILABLE` | Quotas: the rate-limit Redis cannot be reached, is deactivated (`RATE_LIMITS_STORAGE_HOST=deactivated`), or does not answer within 2 s. A disconnected Redis counts nothing; a connection still open but stuck may still count the consumption once it answers again, so a retry may count twice |
