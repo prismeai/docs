@@ -1,0 +1,137 @@
+---
+title: 'Self-hosting and security FAQ'
+description: 'Answers to common questions about upgrades, network and proxy settings, databases, availability, security reviews, and Helm configuration for self-hosted instances.'
+---
+
+This page answers the questions platform operators ask most often about running and securing a self-hosted Prisme.ai instance. For the full guides, see the [Self-hosting overview](/self-hosting/overview); for anything not covered here, [contact support](/resources/support/contact).
+
+## Upgrade the platform
+
+<AccordionGroup>
+  <Accordion title="How do I prepare an upgrade of my self-hosted instance?">
+    Read the breaking changes of every version between yours and the target, install the target release tag, then validate it on a preproduction environment with the end-to-end tests of the same tag. See [Updates](/self-hosting/operations/updates) and [Breaking changes](/get-started/breaking-changes).
+  </Accordion>
+  <Accordion title="A feature stops working after an upgrade">
+    **Cause:** the upgrade is partial: services run different tags, or the product workspaces were not updated. **Fix:** confirm every service runs the target tag, then check the `workspaces.bulkImport.completed` events in the Platform workspace activity and re-run the failed import. See [Verify the imports](/self-hosting/operations/updates#3-verify-the-imports).
+  </Accordion>
+  <Accordion title="Workspaces are skipped during a platform pull">
+    **Cause:** a workspace whose content has not changed since its last import is skipped. **Fix:** re-run the pull with `forceReimport: true` to reimport every target workspace. See [What the import actually does](/self-hosting/operations/updates#what-the-import-actually-does).
+  </Accordion>
+  <Accordion title="Invalid update on unknown field after an upgrade">
+    **Cause:** a collection schema was not migrated on your database. **Fix:** restart the runtime pods on the target version, then re-run the platform pull with `forceReimport: true`. See [Updates](/self-hosting/operations/updates).
+    {/* REVIEW: also seen as `cannot cast type text[] to jsonb`; automatic type conversion requires PostgreSQL 16 or later (not documented). */}
+  </Accordion>
+  <Accordion title="indexing_verdict_never_arrived after upgrading to 27.10 or later">
+    **Cause:** the crawler must present a platform service account to return its results. **Fix:** upgrade `prismeai-apps` to `0.8.0` or later with `global.apiUrl` and `global.internalApiUrl` set, then run the release migrations. See [Breaking changes](/get-started/breaking-changes) and [Updates](/self-hosting/operations/updates).
+  </Accordion>
+  <Accordion title="FailedToRetrieveAccessToken on Vertex AI with Workload Identity">
+    **Cause:** automations can no longer reach cloud metadata addresses, where Workload Identity gets its token. **Fix:** set a service account key in the Vertex app configuration. See [Breaking changes](/get-started/breaking-changes).
+  </Accordion>
+</AccordionGroup>
+
+## Configure network, proxy, and SSO
+
+<AccordionGroup>
+  <Accordion title="SSO loops or returns JwksError after a redeployment">
+    **Cause:** the API URL changed and the identity provider still redirects to the previous callback. **Fix:** update the redirect URI in your identity provider, set the internal API URL, and follow `/v2/login/callback` in the API gateway logs. See [Authentication and SSO](/self-hosting/entreprise/authentication).
+    {/* REVIEW: diagnosis based on support cases; confirm the recommended checks (internalApiUrl, LOG_LEVEL=debug). */}
+  </Accordion>
+  <Accordion title="Outbound calls fail in one environment only">
+    Compare `HTTPS_PROXY` and `NO_PROXY` with a working environment, set `INTERNAL_API_URL` so the platform does not call itself through the proxy, and add your certificate authority to the runtime, crawler, and functions pods. See [Configuration](/self-hosting/kubernetes/configuration).
+    {/* REVIEW: several support cases had no documented root cause; confirm this checklist. */}
+  </Accordion>
+  <Accordion title="Users see network error in conversations">
+    **Cause:** the connection between the server and the browser was cut, often by a proxy, a VPN, an antivirus, or a load balancer idle timeout. **Fix:** reload the conversation to get the answer back, and ask your network team to set the load balancer idle timeout to 60 seconds.
+    {/* REVIEW: no canonical page for this diagnosis. */}
+  </Accordion>
+  <Accordion title="Large uploads fail or long calls return 504 Gateway Timeout">
+    Every network hop (load balancer, reverse proxy, ingress) must accept bodies up to 100 MB and long enough timeouts. Above 50 MB, also raise `UPLOADS_MAX_SIZE` on the workspaces service. See [Environment variables](/self-hosting/kubernetes/environment-variables).
+  </Accordion>
+  <Accordion title="Which outbound IP addresses should we allow?">
+    Ask support for the outbound IP addresses of your instance, then allow them on your firewall and identity provider: the crawler, connectors, and SSO use them.
+    {/* REVIEW: no official list of outbound IP addresses per instance; confirm their stability. */}
+  </Accordion>
+  <Accordion title="HTTPS proxies for HTTPS destinations are not supported">
+    **Cause:** the proxy is declared with an `https://` scheme. **Fix:** set `HTTPS_PROXY=http://proxy.example.com:3128`, add `localhost,127.0.0.1` to `NO_PROXY`, restart the crawler, and run the synchronization again. See [Crawler and search engine](/self-hosting/entreprise/crawler-searchengine).
+  </Accordion>
+  <Accordion title="SSO redirects to the private URL behind a load balancer">
+    **Fix:** set `OIDC_PROVIDER_URL` on the API gateway, runtime, and console, and have the load balancer replace the `X-Forwarded-Host` header with the public host rather than append to it. See [Environment variables](/self-hosting/kubernetes/environment-variables).
+    {/* REVIEW: the X-Forwarded-Host replacement is not documented. */}
+  </Accordion>
+</AccordionGroup>
+
+## Operate databases and storage
+
+<AccordionGroup>
+  <Accordion title="Maximum shards open when creating a knowledge base">
+    **Cause:** the Elasticsearch or OpenSearch cluster reached its shard limit, 1000 per data node by default. **Fix:** delete unused indices, reduce replicas, or add data nodes; on the SaaS offering, contact support. See [When the cluster reaches the shard limit](/self-hosting/databases/elasticsearch#when-the-cluster-reaches-the-shard-limit).
+  </Accordion>
+  <Accordion title="SaveError or disk usage exceeded on attachments">
+    **Cause:** the Elasticsearch or OpenSearch disk, or the uploads volume, is full. **Fix:** free space or extend the volume, then upload the affected documents again. See [Monitoring thresholds](/self-hosting/production-readiness/monitoring-thresholds).
+  </Accordion>
+  <Accordion title="Which Redis configuration do you recommend?">
+    Run Redis 6.2 or later with AOF persistence: the crawler keeps its state in Redis, and a restart without persistence can lose accepted work. See [Persistence for crawler state](/self-hosting/databases/redis#persistence-for-crawler-state).
+  </Accordion>
+  <Accordion title="Files disappear from our S3 bucket">
+    Check the bucket lifecycle rules, since an age-based purge also deletes files the platform needs, and check that the workspaces service keeps its IAM permissions on the bucket.
+  </Accordion>
+  <Accordion title="How do I keep Elasticsearch or OpenSearch from filling up?">
+    Enable the automated cleanup of events indices and their lifecycle policies, then alert on disk usage and shard count. See [Events automated cleanup](/self-hosting/databases/elasticsearch#events-automated-cleanup).
+  </Accordion>
+  <Accordion title="Can several instances share one Elasticsearch cluster?">
+    Yes. Each family of indices has a configurable prefix, such as `ELASTIC_INDICES_PREFIX`, and the platform user only needs a few cluster privileges. See [Least privileges](/self-hosting/databases/elasticsearch#least-privileges).
+  </Accordion>
+</AccordionGroup>
+
+## Keep the platform available
+
+<AccordionGroup>
+  <Accordion title="How do I stabilize a crawler that saturates its CPU or restarts in a loop?">
+    Give the crawler at least 2 CPUs and an autoscaler from 2 to 5 pods, use `CRAWLER_RELIABILITY_MODE=full`, and run every chart on the same version. See [Reliability mode](/self-hosting/entreprise/crawler-searchengine#reliability-mode).
+  </Accordion>
+  <Accordion title="The platform returns 502, 503, or 504 errors">
+    **Cause:** pods restart because they lack memory or disk, or a service runs a single replica. **Fix:** check pod restarts, memory, and disk, run the API gateway with at least 2 replicas, and deploy MongoDB, Elasticsearch, and Redis on 3 nodes. See [Production requirements](/self-hosting/production-readiness/requirements).
+    {/* REVIEW: confirm node sizing guidance against the requirements page. */}
+  </Accordion>
+  <Accordion title="Which log errors can I ignore?">
+    `runtime.yml not found` (a webhook calls a deleted workspace), `Invalid JWT signature`, `invalid gateway.signup.succeeded event`, and the crawler's Fontconfig or matplotlib warnings at startup have no functional impact.
+  </Accordion>
+  <Accordion title="All Custom Code calls fail at once">
+    **Cause:** the functions pod was killed for lack of memory (`OOMKilled`) or is unavailable. **Fix:** raise its memory limit and restart it. See [Functions](/self-hosting/entreprise/functions).
+  </Accordion>
+</AccordionGroup>
+
+## Handle security reviews
+
+<AccordionGroup>
+  <Accordion title="How do I handle penetration test findings?">
+    Upgrade first, then send the report to support. If you use SSO, set `DISABLE_LOCAL_SIGNUP=true` and `DISABLE_LOCAL_SIGNIN=true` on the API gateway and disable the legacy `prismeai-pages` service. See [Authentication and SSO](/self-hosting/entreprise/authentication).
+  </Accordion>
+  <Accordion title="Does a CVE reported on a Prisme.ai image affect us?">
+    Open a security ticket with the scanner report: support confirms whether the flaw is exploitable and which version fixes it. A PHP CVE comes from the legacy `prismeai-pages` image, which you can disable. See [Compliance](/resources/security/compliance).
+  </Accordion>
+</AccordionGroup>
+
+## Configure the deployment
+
+<AccordionGroup>
+  <Accordion title="helm pull returns 403">
+    **Fix:** run `helm repo update`, then pass `--version` with a chart version listed in the release notes. See [Helm](/self-hosting/kubernetes/helm).
+  </Accordion>
+  <Accordion title="How do I add sidecars such as PgBouncer to the charts?">
+    Use the `sidecars` and `initContainers` values of the `prismeai-core` and `prismeai-apps` charts. See [Resources](/self-hosting/kubernetes/resources).
+    {/* REVIEW: values available from prismeai-core 1.12.0 and prismeai-apps 0.7.0, not documented. */}
+  </Accordion>
+  <Accordion title="An npm library cannot be installed without internet access">
+    Declare your internal registry with `NPM_CONFIG_REGISTRY` in the apps values, run the Helm upgrade, then save the affected Custom Code again. See [Functions](/self-hosting/entreprise/functions).
+  </Accordion>
+  <Accordion title="How do I configure SMTP and speed up bulk user creation?">
+    Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_SECURE` on the API gateway, and raise `RATE_LIMIT_SIGNUP` for bulk sign-ups. See [Environment variables](/self-hosting/kubernetes/environment-variables).
+  </Accordion>
+  <Accordion title="The health check reports API key errors after a Helm deployment">
+    **Cause:** with ArgoCD or `helm template`, the chart regenerates the internal API key at each render. **Fix:** set `global.secrets.allowCreation: false` after the first install, then restart the API gateway, events, runtime, and workspaces together. See [Helm](/self-hosting/kubernetes/helm).
+  </Accordion>
+  <Accordion title="decryption operation failed on a connector">
+    **Cause:** the secrets encryption master keys were lost or regenerated. **Fix:** delete the affected secrets, reconnect the connector, and back up the `masterKeys` value. See [Encryption keys](/self-hosting/operations/encryption-keys).
+  </Accordion>
+</AccordionGroup>
