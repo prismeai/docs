@@ -1,0 +1,109 @@
+---
+title: "Realtime transcription in an app"
+description: "Stream the microphone from a Builder app page and get live transcripts through the LLM Gateway realtime relay"
+---
+
+The LLM Gateway serves a realtime transcription relay: a browser streams audio over a WebSocket and receives the transcripts as the user speaks. It speaks the OpenAI Realtime protocol, transcription only (no agent, no speech). The provider and its key stay on the platform: the browser never sees them.
+
+A page opens the relay in two steps:
+
+1. A backend automation of your app, running as the signed-in user, asks the LLM Gateway for a short-lived **realtime secret**.
+2. The page opens the WebSocket with that secret.
+
+**Requires:** a transcription model served by Azure OpenAI or OpenAI (see [Realtime transcription](/products/ai-governance/model-governance#realtime-transcription)), the **Use Audio Transcriptions** permission, and a user signed in with a real session.
+
+## Get a realtime secret
+
+Call `POST {apiUrl}/workspaces/slug:llm-gateway/webhooks/v1/realtime/client_secrets` from an automation of your workspace, as the user. It answers:
+
+```json
+{
+  "value": "<secret>",
+  "expires_at": 1765280000,
+  "url": "wss://<api host>/v2/workspaces/slug:llm-gateway/ws/v1/realtime",
+  "session": { "type": "transcription", "object": "realtime.session" }
+}
+```
+
+The secret:
+
+- is valid for **60 seconds** by default (`expires_at`, Unix seconds), and opens **one** connection only: a second attempt with the same secret is refused;
+- only opens this WebSocket: every HTTP route of the API refuses it;
+- belongs to the caller's session. Access tokens and service accounts cannot get one: the app must run with the session of a signed-in user. Once open, the connection outlives the secret, but not the session: it is closed when the user's session expires or is revoked.
+
+Your automation relays the secret to the page. Declare `redact: true` on it in the output schema, so that it never appears in the execution events of your workspace (see [Protecting sensitive fields](/products/ai-builder/automations#protecting-sensitive-fields)):
+
+```yaml
+slug: realtime-secret
+name: Realtime secret
+when:
+  endpoint: true
+schemas:
+  - output:
+      type: object
+      properties:
+        value:
+          redact: true
+do:
+  - fetch:
+      url: '{{global.apiUrl}}/workspaces/slug:llm-gateway/webhooks/v1/realtime/client_secrets'
+      method: post
+      output: secret
+output: '{{secret}}'
+```
+
+## Open the relay from the page
+
+Pass the secret as the `openai-insecure-api-key.<secret>` WebSocket sub-protocol (browsers cannot set an `Authorization` header). Never put it in the query string. Then send the audio as base64 PCM16, mono, 24 kHz, in `input_audio_buffer.append` events:
+
+```js
+const secret = await (await fetch('./realtime-secret', { method: 'POST' })).json();
+const ws = new WebSocket(secret.url, ['realtime', `openai-insecure-api-key.${secret.value}`]);
+
+ws.onopen = () => {
+  ws.send(JSON.stringify({
+    type: 'session.update',
+    session: { type: 'transcription', audio: { input: { transcription: { language: 'en' } } } },
+  }));
+  // Capture the microphone at 24 kHz, convert it to PCM16, then for each chunk:
+  // ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: base64Pcm16 }));
+};
+
+ws.onmessage = ({ data }) => {
+  const event = JSON.parse(data);
+  if (event.type === 'conversation.item.input_audio_transcription.delta') showPartial(event.delta);
+  if (event.type === 'conversation.item.input_audio_transcription.completed') showFinal(event.transcript);
+  if (event.type === 'error') console.warn(event.error.code, event.error.message);
+};
+```
+
+An OpenAI SDK can also be used: point its base URL to `wss://<api host>/v2/workspaces/slug:llm-gateway/ws/v1`.
+
+<Warning>
+A page served by a workspace endpoint is answered with a `script-src 'self'` Content Security Policy: an inline `<script>` is blocked. Serve the script from a separate endpoint of the same workspace and load it with `<script src="./my-script-endpoint"></script>`.
+</Warning>
+
+## What the client can send
+
+| Event | Effect |
+|-------|--------|
+| `input_audio_buffer.append` | Audio, base64 PCM16 at 24 kHz. Audio sent faster than real time closes the connection (`audio_rate_exceeded`). |
+| `session.update` | Tunes the session: `audio.input.transcription.language` (ISO-639-1) and `prompt` (up to 1,000 characters), `audio.input.turn_detection` (`server_vad` with `silence_duration_ms` from 200 to 2000, or `null` to commit turns yourself), `audio.input.noise_reduction` (`near_field`, `far_field` or `null`), `include` (`item.input_audio_transcription.logprobs`). The model cannot be chosen: the governance picks it. |
+| `input_audio_buffer.commit` | Ends the current turn, when `turn_detection` is `null`. |
+| `input_audio_buffer.clear` | Drops the audio not yet transcribed. |
+
+`session.update`, `input_audio_buffer.commit` and `input_audio_buffer.clear` are rate-limited: a burst of 20, then 5 per second. An event over the limit is answered with an `error` event (code `rate_limit_exceeded`) and is not applied; the connection stays open.
+
+The language can also be passed when opening the connection, as `?language=fr` on the WebSocket URL.
+
+## When the connection closes
+
+| Cause | What the client receives |
+|-------|--------------------------|
+| No audio received for 5 minutes by default (silence counts as audio) | `error` with code `idle_timeout`, close code `4000` |
+| The session reaches its maximum duration (4 hours by default) | `error` with code `session_max_duration` |
+| The user's transcription time for the day is used up | `error` with code `QUOTA_EXCEEDED` |
+| The user's session expires or is revoked | `error` with code `session_expired` |
+| The session is refused when it opens | `error` with code `FORBIDDEN`, `NO_TRANSCRIPTION_MODEL`, `MODEL_NOT_ALLOWED`, `UNSUPPORTED_PROVIDER` or `QUOTA_EXCEEDED`, then close code `1008` |
+
+Quotas, limits and the model are set by the platform and the organization: see [Realtime transcription](/products/ai-governance/model-governance#realtime-transcription).
