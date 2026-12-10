@@ -1,87 +1,57 @@
 ---
 title: "Realtime transcription in an app"
-description: "Stream the microphone from a Builder app page and get live transcripts through the LLM Gateway realtime relay"
+description: "Stream the microphone from a Builder app and get live transcripts through the LLM Gateway realtime relay"
 ---
 
 The LLM Gateway serves a realtime transcription relay: a browser streams audio over a WebSocket and receives the transcripts as the user speaks. It speaks the OpenAI Realtime protocol, transcription only (no agent, no speech). The provider and its key stay on the platform: the browser never sees them.
 
-A page opens the relay in two steps:
+**Requires:** a transcription model served by Azure OpenAI or OpenAI (see [Realtime transcription](/products/ai-governance/model-governance#realtime-transcription)), the **Use Audio Transcriptions** permission, and a signed-in user.
 
-1. A backend automation of your app, running as the signed-in user, asks the LLM Gateway for a short-lived **realtime secret**.
-2. The page opens the WebSocket with that secret.
+The relay is a WebSocket of the LLM Gateway, `wss://<api host>/v2/workspaces/slug:llm-gateway/ws/v1/realtime`, opened with the user's own session, as the voice mode of the chat:
 
-**Requires:** a transcription model served by Azure OpenAI or OpenAI (see [Realtime transcription](/products/ai-governance/model-governance#realtime-transcription)), the **Use Audio Transcriptions** permission, and a user signed in with a real session.
+- from an [isolated app](/products/ai-builder/isolated-apps), the page opens it for the app: the app never holds the user's token;
+- from a client that holds the user's token (your own front end, a server), pass it as the `openai-insecure-api-key.<token>` WebSocket sub-protocol (browsers cannot set an `Authorization` header), or as a `Bearer` header from a server. Never put it in the query string.
 
-## Get a realtime secret
+The connection lives as long as the user's session: it is closed when the session expires or is revoked.
 
-Call `POST {apiUrl}/workspaces/slug:llm-gateway/webhooks/v1/realtime/client_secrets` from an automation of your workspace, as the user. It answers:
+## Open the relay from an isolated app
 
-```json
-{
-  "value": "<secret>",
-  "expires_at": 1765280000,
-  "url": "wss://<api host>/v2/workspaces/slug:llm-gateway/ws/v1/realtime",
-  "session": { "type": "transcription", "object": "realtime.session" }
+`app.realtime.connect()` returns at once an object that behaves as a browser `WebSocket` (`readyState`, `onopen`, `onmessage`, `onerror`, `onclose`, `addEventListener`, `send`, `close`): code written for an OpenAI Realtime WebSocket runs unchanged. Wait for `open`, then send the audio as base64 PCM16, mono, 24 kHz, in `input_audio_buffer.append` events:
+
+```js
+if (app.hasCapability('ai.prisme/realtime')) {
+  const ws = app.realtime.connect({ language: 'en' });
+
+  ws.onopen = () => {
+    ws.send(JSON.stringify({
+      type: 'session.update',
+      session: { type: 'transcription', audio: { input: { transcription: { language: 'en' } } } },
+    }));
+    // Capture the microphone at 24 kHz, convert it to PCM16, then for each chunk:
+    // ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: base64Pcm16 }));
+  };
+
+  ws.onmessage = ({ data }) => {
+    const event = JSON.parse(data);
+    if (event.type === 'conversation.item.input_audio_transcription.delta') showPartial(event.delta);
+    if (event.type === 'conversation.item.input_audio_transcription.completed') showFinal(event.transcript);
+    if (event.type === 'error') console.warn(event.error.code, event.error.message);
+  };
 }
 ```
 
-The secret:
+The page offers `ai.prisme/realtime` to a signed-in user only, and opens no other WebSocket for the app. An app keeps at most 2 connections open; a frame over 256 KB, or more than 3,000 frames in 10 seconds on one connection, closes it. Leaving the app closes them.
 
-- is valid for **60 seconds** by default (`expires_at`, Unix seconds), and opens **one** connection only: a second attempt with the same secret is refused;
-- only opens this WebSocket: every HTTP route of the API refuses it;
-- belongs to the caller's session. Access tokens and service accounts cannot get one: the app must run with the session of a signed-in user. Once open, the connection outlives the secret, but not the session: it is closed when the user's session expires or is revoked.
-
-Your automation relays the secret to the page. Declare `redact: true` on it in the output schema, so that it never appears in the execution events of your workspace (see [Protecting sensitive fields](/products/ai-builder/automations#protecting-sensitive-fields)):
-
-```yaml
-slug: realtime-secret
-name: Realtime secret
-when:
-  endpoint: true
-schemas:
-  - output:
-      type: object
-      properties:
-        value:
-          redact: true
-do:
-  - fetch:
-      url: '{{global.apiUrl}}/workspaces/slug:llm-gateway/webhooks/v1/realtime/client_secrets'
-      method: post
-      output: secret
-output: '{{secret}}'
-```
-
-## Open the relay from the page
-
-Pass the secret as the `openai-insecure-api-key.<secret>` WebSocket sub-protocol (browsers cannot set an `Authorization` header). Never put it in the query string. Then send the audio as base64 PCM16, mono, 24 kHz, in `input_audio_buffer.append` events:
+## Open the relay with a token
 
 ```js
-const secret = await (await fetch('./realtime-secret', { method: 'POST' })).json();
-const ws = new WebSocket(secret.url, ['realtime', `openai-insecure-api-key.${secret.value}`]);
-
-ws.onopen = () => {
-  ws.send(JSON.stringify({
-    type: 'session.update',
-    session: { type: 'transcription', audio: { input: { transcription: { language: 'en' } } } },
-  }));
-  // Capture the microphone at 24 kHz, convert it to PCM16, then for each chunk:
-  // ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: base64Pcm16 }));
-};
-
-ws.onmessage = ({ data }) => {
-  const event = JSON.parse(data);
-  if (event.type === 'conversation.item.input_audio_transcription.delta') showPartial(event.delta);
-  if (event.type === 'conversation.item.input_audio_transcription.completed') showFinal(event.transcript);
-  if (event.type === 'error') console.warn(event.error.code, event.error.message);
-};
+const ws = new WebSocket(
+  'wss://<api host>/v2/workspaces/slug:llm-gateway/ws/v1/realtime?language=en',
+  ['realtime', `openai-insecure-api-key.${token}`],
+);
 ```
 
-An OpenAI SDK can also be used: point its base URL to `wss://<api host>/v2/workspaces/slug:llm-gateway/ws/v1`.
-
-<Warning>
-A page served by a workspace endpoint is answered with a `script-src 'self'` Content Security Policy: an inline `<script>` is blocked. Serve the script from a separate endpoint of the same workspace and load it with `<script src="./my-script-endpoint"></script>`.
-</Warning>
+Then speak the same events as above. An OpenAI SDK can also be used: point its base URL to `wss://<api host>/v2/workspaces/slug:llm-gateway/ws/v1`.
 
 ## What the client can send
 
