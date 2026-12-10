@@ -165,17 +165,41 @@ claude-3-sonnet → claude-3-haiku
 gpt-4 → gpt-4-turbo
 ```
 
-Failover activates when the primary model returns errors, not for quota limits.
+Failover activates when the provider returns an error, not when the organization reaches its own quotas (see [Quota Policy](#quota-policy)).
 
 **Failover behavior:**
 - Models are tried in this order: the agent's **Fallback Models**, then the mapping's target, then the default completion model
-- **5xx errors**: switches to the failover model from the mapping, or falls back to the default completion model (with linear backoff 1s, 2s, 3s...)
-- **429 rate limits**: retries the same model after a 5s backoff, then switches to the next model
-- **Other 4xx errors**: returned immediately without retry
-- Up to 3 attempts (configurable, hard cap of 10)
+- **No answer, timeout, 408 and 5xx errors**: the same model is tried again after a short pause, then the next model
+- **429 rate limits**: the same model is tried again after about 5 seconds, then the next model
+- **401, 402, 403 and 404 errors** (the provider refuses the account, its billing, its access or the model): the next model is tried at once
+- **Other 4xx errors** (the provider refuses the request itself, an invalid parameter for example) and errors without a status: returned at once, unless the next model is one of the agent's **Fallback Models**, which is then tried. The mapping's target and the default completion model are not tried on such an error: they would most likely refuse the same request
+- Content-policy refusals are returned as they are, never sent to another model
+- Each model gets two tries by default
 - Failover models are validated against governance access controls before use
 - Streaming answers fail over too, as long as nothing has reached the user yet: once the answer has started, a failure ends it with an error
 - When another model answers in the chat, the user is told which one: see [When Another Model Answers](/products/ai-securechat/conversation-management#when-another-model-answers)
+
+### Reasoning effort
+
+Reasoning effort sets how much a model thinks before it answers. Agents can set it only on models whose levels have been retrieved, on the scale **Off**, **Minimal**, **Low**, **Medium**, **High**, **Extra high** and **Max**.
+
+**On the model.** In **Govern → Models**, open a chat model and go to its **Reasoning effort** section:
+
+- **Retrieve levels** (**Retrieve again** once levels exist) reads the levels the model accepts: from the provider API when it publishes them (source **Provider API**), measured with test calls otherwise (source **Probe**). The probe reads the saved model, so save a new model first. The levels found, with their source and date, are listed under **Levels retrieved**. If the result is inconclusive, nothing is recorded.
+- **Made available to agents** is the subset of retrieved levels that agents can choose from.
+- **Default level** is sent when the agent sets no level. Without a default, the model runs at its own provider default.
+
+Without any retrieved level, agents cannot set a reasoning effort on the model and the gateway sends none.
+
+**For the organization.** In **Agents Controls → Models**, **Maximum reasoning effort** caps every agent of the organization, on top of the levels each model makes available. The default is **No maximum**. A model whose levels are all above the cap runs at its lowest one.
+
+**How a call is resolved.**
+
+1. The level asked by the agent, or by the user in the chat when the agent allows it; otherwise the model's default level.
+2. A level the model does not offer is brought to the closest level it offers.
+3. The result stays under the organization's maximum.
+
+The agent side is described in [Agent Settings › Reasoning effort](/products/agent-factory/settings#reasoning-effort), the chat side in [Reasoning effort in the chat](/products/ai-securechat/conversation-management#reasoning-effort).
 
 ### Via the API
 
@@ -427,7 +451,7 @@ Reserved to platform superadmins, in **Govern → Models**.
 
 **In the model form.** Open a model, or add one:
 
-- The **Catalogue model** select (**Modèle catalogue** in the French interface), at the top of the form, links the model to a catalogue entry. When it is empty, it is pre-selected by matching the model id, and re-matched as you type the id, until you pick an entry yourself. Choose **None** to unlink the model.
+- The **Reference model (optional)** select (**Modèle de référence (facultatif)** in the French interface), right after the **Type**, links the model to a catalogue entry. It lists only the catalogue models of the chosen type (a **Multimodal** model counts as **Completion**), and is not shown for a type the catalogue has none of, such as **Speech synthesis**, unless the model is already linked. When it is empty, it is pre-selected by matching the model id, and re-matched as you type the id, until you pick a model yourself; the line **Recognised as …, details prefilled.** under the select then tells you so (**Recognised as ….** when editing a model). Otherwise the help under the select explains that the matching catalogue model prefills the details (name, capabilities, limits, end of life), and that **Update from catalogue** refreshes them later, except the name. Changing the type unlinks a model of another type; switching between **Completion** and **Multimodal** keeps the link. Choose **None** to unlink the model.
 - Next to each metric (Eco Score, Cost Tier, Energy/Token, PUE Profile), the training date and the context window, a **Prisme.ai suggestion** badge shows the recommended value when yours differs. **Apply** copies it into the field. A suggestion bar does the same for capabilities, listing only the flags that differ.
 - On a new model, the fields you have not touched are pre-filled from the linked entry, including the **End of life** date, the request-handling flags (forced tool choice, [system messages sent mid-conversation](#system-messages-sent-mid-conversation)) and the parameters to exclude or rename (see [Per-model exclusions and renames](#per-model-exclusions-and-renames)).
 - An info icon on the **Pricing** heading shows the entry's reference price. It is indicative only and is never copied into your prices.
@@ -468,7 +492,7 @@ In **Update from catalogue**, the **To update** tab is the sync's dry run, per-r
 
 Each model can carry a `catalog_id`, the `key` of its catalogue entry. Model ids differ from one environment to the next (`az-gpt-4o`, `vertex-claude-sonnet-4-6`…), so the link is resolved **once by name** and then stored. From then on, everything joins on `catalog_id` without re-matching names.
 
-In Govern, it is the **Catalogue model** select of the model form.
+In Govern, it is the **Reference model** select of the model form.
 
 #### Via the API
 
@@ -538,6 +562,14 @@ The sync requires write access to models.
 <Warning>
 **Run a dry run first, and read it.** With `"dry_run": false`, the sync overwrites the selected metrics and capabilities on every matched model, including values you set on purpose. Use `fields` and `model_ids` to keep it to what you mean to change. The model cache is flushed for each updated model, so the new values apply to the next call.
 </Warning>
+
+### Models not declared in any provider
+
+The reverse case: a model registered in Govern whose id no LLM Gateway provider declares, in its models, its deployments or as a model alias, cannot be called. The gateway has no route to it.
+
+- **When adding a model.** The model form asks for the **Type** first, with no default. Once the type is chosen, leaving the **Model ID** field with an id that no provider declares shows an orange warning, **No provider declares this model yet** (**Aucun fournisseur ne déclare encore ce modèle** in the French interface). It does not block: you can still save the model, but it cannot be called until a provider declares it. **Declare it in a provider** opens the **Providers** tab in a new browser tab, so the form keeps what you typed. Once the id is saved in a provider, come back to the form: the warning goes away.
+- **Speech synthesis models** never show it. They are reached through their own provider and voices (see [Speech synthesis models and voices](#speech-synthesis-models-and-voices)), not through the providers' model lists.
+- **In the model list**, such a model has an orange warning icon next to its id. Hover it to read **No provider declares this model: it cannot be called.**
 
 ### Models declared but not registered
 

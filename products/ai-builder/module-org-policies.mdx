@@ -1,0 +1,437 @@
+---
+title: "Org Policies Module"
+description: "Read the effective policy of an organization from an automation (platform defaults, plan values, organization settings and exceptions), and count consumptions against its quotas"
+---
+
+<Info>Introduced in v27.12.0.</Info>
+
+Runtime modules are the built-in capabilities you call from automations, and the **org-policies** module reads organization policies. A policy is a document a product defines (`<product>/<name>`, for example `llm-gateway/quotas`) and that several layers fill:
+
+1. the **platform** document, with its merge rules;
+2. the platform entry of the organization's **plan** (`plan:<plan>`), then the platform entry of the organization (`org:<slug>`);
+3. the **organization** document;
+4. the organization **entries** of the subject: its role (`role:<slug>`), its groups in the alphabetical order of their slugs (`group:<slug>`), then the user (`user:<id>`).
+
+Each layer overrides the previous one field by field, then the platform merge rules apply (`locked`, `ceiling`, `floor`, `subset`, `union`). Expired entries are ignored. Policies and entries are written through the API (`/v2/orgs/{orgSlug}/policies`). The module reads them, counts the [quotas](#quotas-consumequota-and-getquota) they define, and lets a product [seed its platform policy](#seedplatformpolicy-the-platform-policy-of-a-product) when it is installed.
+
+## get: the effective policy
+
+```yaml
+- run:
+    module: org-policies
+    function: get
+    parameters:
+      name: quotas
+    output: policy
+- set:
+    name: limit
+    value: '{{policy.effective.limit}}'
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | Policy name |
+| `product` | string | no | Policy product. Defaults to the slug of the workspace running the automation |
+| `org` | string | no | Organization slug. Defaults to the organization of the session |
+| `subject` | string | no | `org` for the organization level, without entries; `user:<id>` for another user. Defaults to the user of the run |
+
+Returns:
+
+| Field | Description |
+|---|---|
+| `effective` | The effective policy |
+| `sources` | For each field path, the level that set it: `platform`, `plan`, `orgOverride` (the platform entry of the organization), `org`, or an entry key (`role:maker`, `group:sales`, `user:<id>`) |
+| `overridden` | Values the platform rules set aside, with the `rule` and the value `applied` instead: an organization value above a lowered ceiling, an element removed from a `subset`… |
+| `merge` | The platform merge rules (`mode`, `fields`), or `null` |
+| `constraints` | For each field a platform rule covers, its bound: `{ rule, value, source }` (the locked value, the ceiling, the allowed list…, and the level setting it: `platform`, `plan` or `orgOverride`). A field locked without a platform value has no `value`; in `protected` mode, every field of the platform base appears as `locked`. Useful to show a limit, or grey a locked field |
+| `version` | Version of the organization document, `0` when it does not exist |
+
+A policy that exists nowhere returns `effective: {}` and `version: 0`, without error.
+
+## getEntry: one entry
+
+```yaml
+- run:
+    module: org-policies
+    function: getEntry
+    parameters:
+      name: quotas
+      key: 'user:{{targetUserId}}'
+    output: entry
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | Policy name |
+| `key` | string | yes | Entry key: `role:<slug>`, `group:<slug>`, `user:<id>` |
+| `product` | string | no | Defaults to the slug of the workspace running |
+| `org` | string | no | Defaults to the organization of the session |
+
+Returns `{ key, value, expiresAt, reason, version }`, or `null` when the entry does not exist. A user reading their own entry gets it without `reason`, as in the API. An expired entry is returned as is: compare `expiresAt` yourself.
+
+## listEntries: one page of entries
+
+```yaml
+- run:
+    module: org-policies
+    function: listEntries
+    parameters:
+      name: quotas
+      prefix: 'group:'
+      limit: 100
+    output: page
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | Policy name |
+| `product` | string | no | Defaults to the slug of the workspace running |
+| `org` | string | no | Defaults to the organization of the session |
+| `prefix` | string | no | Only the keys starting with it |
+| `cursor` | string | no | `nextCursor` of the previous page |
+| `limit` | number | no | Entries per page, 50 by default, 100 at most |
+
+Returns `{ entries, nextCursor }` (the API names the list `results`), entries sorted by key. `nextCursor` is `null` on the last page.
+
+## Who reads what
+
+The workspace running the automation and the user of the run are read by the platform, never taken from the parameters.
+
+| Function | Allowed when |
+|---|---|
+| `get` for the user of the run, or `subject: org` | The user (or the org API key) belongs to the organization read |
+| `get` for another `subject` | The workspace running **is the product** (its slug equals `product`), or the user has `<product>:<name>:read` or `:write` (or `<product>:<name>:*`, `<product>:*`, `orgs:policies:read`, `orgs:policies:manage`, `*`), as in the API |
+| `getEntry` | Same as above, or the key is the user's own entry (`user:<their id>`, then without `reason`) |
+| `listEntries` | The workspace running is the product, or the user has one of the permissions above |
+
+So a product's own workspace (the LLM Gateway, for example) resolves the exceptions of any user of the organization, while its users cannot read each other's entries.
+
+`org` can name another organization of the user. An organization the user does not belong to is refused, with one exception: a workspace the instance lists in `PRIVILEGED_WORKSPACES` with `orgPolicies.read` reads the effective policy (`get` only) of the policies listed there, in any organization, even in a run without session:
+
+```json
+{ "storage": { "orgPolicies": { "read": ["storage/files", "llm-gateway/*"] } } }
+```
+
+An organization cannot grant this to itself: it exists only in the instance configuration.
+
+### Runs without session
+
+- **Triggered by an event**: the run keeps the organization, role and groups of whoever emitted the event, and reads like the original request.
+- **Schedules**: a scheduled run has no organization and no user. Only a privileged workspace can read, passing `org`.
+- **Agents** running under their service account read the organization of their token.
+
+## Quotas: consumeQuota and getQuota
+
+A quota is a key of a policy document that the product counts a consumption against: an LLM budget per user, voice minutes, indexed pages… The limit is resolved like any policy value, so the platform, plan, organization, role, group and user levels apply. The module counts and reports; it **never refuses**. The automation reads the mode and decides to block, degrade or warn.
+
+```yaml
+# llm-gateway/quotas, organization document
+user_budget:
+  enabled: true
+  limit: 50000000            # integer, in the unit of the product; 0 blocks at once
+  unit: micro_usd            # label only
+  period: { type: month, tz: Europe/Paris }   # month | week | day | window (seconds) | none
+  thresholds:                # sorted by at, in percent of the limit
+    - { name: warning, at: 80 }
+    - { name: degraded, at: 100 }
+    - { name: blocked, at: 120 }
+  resolve: [role, group, user]   # optional: the exception levels that apply, all by default
+```
+
+`limit` and `period` are required when the quota is enabled. Threshold names are unique, `normal` is reserved, and `at` is above 0. The values are checked when they are read: an invalid effective quota fails with `ORG_QUOTA_INVALID`.
+
+The limit is resolved differently from other policy values in two ways:
+- Of several **groups**, the most favorable one wins rather than the last by slug. A group excluding the subject (`enabled: false`) wins, otherwise the highest `limit`. Groups counted over different periods compare their limits prorated by the length of the period (a month averaging 30.44 days, a `window` its `seconds`): 1000 a day wins over 5000 a month. A period `none`, never renewed, loses to any renewed one. On a tie, the first slug in alphabetical order wins. The other fields of the quota (thresholds, period) come from that group.
+- **`resolve`** limits the exception levels: with `resolve: [user]`, the `role:` and `group:` entries are ignored for this quota.
+
+The platform rules apply last, and the groups are compared once they apply. A `user:` exception at 400 under a plan ceiling at 300 gives 300, with `source: plan`.
+
+A `ceiling` on `limit` alone does not bound a quota: an organization entry can still set `enabled: false`, raise the `thresholds` or change the `period`. To cap a quota for real, lock `enabled`, `thresholds` and `period` as well.
+
+```yaml
+- run:
+    module: org-policies
+    function: consumeQuota
+    parameters:
+      policy: quotas
+      name: user_budget
+      consume: '{{cost}}'      # integer; negative for a refund
+    output: quota
+- conditions:
+    '{{quota.mode}} == "blocked"':
+      - set: { name: blocked, value: true }
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `policy` | string | yes | Policy holding the quota |
+| `name` | string | yes | Key of the quota in the policy |
+| `consume` | integer | yes (`consumeQuota`) | Amount to add, negative for a refund. A string holding an integer is accepted. `0` only reads |
+| `subject` | string | no | `user:<id>`, `org` (one counter for the whole organization), or `<type>:<id>` (`apikey:…`, `workspace:…`, a counter of its own at the organization level). The id may hold `:`, as a service account's does. Defaults to the user of the run |
+| `product` | string | no | Defaults to the slug of the workspace running |
+| `org` | string | no | Defaults to the organization of the session |
+
+Both functions return:
+
+| Field | Description |
+|---|---|
+| `enabled` | `false` when the subject is excluded, or when the policy has no such quota |
+| `limit` | The resolved limit, `null` when the policy has no such quota |
+| `source` | The level that set the limit (or the exclusion): `platform`, `plan`, `orgOverride`, `org`, `role:<slug>`, `group:<slug>`, `user:<id>` |
+| `used` | The counter after this call |
+| `remaining` | `limit - used`, never negative |
+| `percent` | `used / limit × 100`, rounded to one decimal, may exceed 100. `null` when the limit is 0 |
+| `mode` | The highest threshold reached, `normal` below all of them. Always `normal` for an excluded subject |
+| `mode_before` | The mode before this call |
+| `crossed` | The thresholds this call crossed upwards, in increasing order. Always empty for `getQuota` |
+| `period` | `{ type, id, start }`, for example `{ type: month, id: 2026-11, start: 2026-10-31T23:00:00Z }` |
+| `reset_at` | When the next period starts |
+
+Details:
+- **Concurrency**: the counter is incremented atomically. Under concurrent calls, a threshold is crossed by exactly one call.
+- **Refunds** lower the counter down to 0, never below. They cross no threshold and emit no event. A consumption that goes back above a threshold after a refund crosses it again, and emits again: each crossing upwards is reported, so that the user is warned each time.
+- **Excluded subjects** (`enabled: false`) are still counted. Their consumption stays visible, and the counter is right if the exclusion is lifted during the period.
+- A **missing quota** is counted too, with `enabled: false` and `source: null`, by calendar month in UTC like any quota without `period`. The product decides whether to call.
+- **A limit of 0** is in its highest mode before any consumption. The first positive consumption returns `mode_before: normal` and crosses every threshold, with one event.
+- **Periods**: `month`, `week` (ISO, `2026-W48`) and `day` start at midnight in `tz` (UTC by default). A `window` of `seconds` starts at the first consumption of the subject. `none` never resets. Changing the period `type` during a period starts a new counter from 0; changing `tz` or `seconds` keeps the counter of the current period, and the new value applies from the next one.
+- **A limit changed** during the period applies at the next call, against the same counter. A limit lowered under the consumption changes the mode at once, but emits no event: no consumption crossed the threshold. Read `mode` rather than wait for the event when a limit may be lowered.
+
+### quotas.threshold.crossed
+
+Each `consumeQuota` call that crosses at least one threshold emits one `quotas.threshold.crossed` event in the product workspace. Automations can listen to it, but cannot emit it themselves:
+
+```json
+{
+  "orgSlug": "acme", "product": "llm-gateway", "policy": "quotas", "quota": "user_budget",
+  "subject": "user:u_123", "mode_before": "normal", "mode": "warning", "crossed": ["warning"],
+  "used": 41000000, "limit": 50000000, "source": "group:sales",
+  "period": { "type": "month", "id": "2026-11", "start": "2026-10-31T23:00:00.000Z" }
+}
+```
+
+The product may emit its own business event as well.
+
+### validateQuota
+
+`validateQuota` checks a quota value without reading anything, and needs no right. A product's policy validator webhook can return its answer as is:
+
+```yaml
+- run:
+    module: org-policies
+    function: validateQuota
+    parameters:
+      value: '{{body.value.user_budget}}'
+      path: user_budget          # optional prefix of the error paths
+    output: result               # { valid, errors: [{ path, message }] }
+```
+
+### Ranking and summary: listQuotaSubjects and quotaSummary
+
+For a quota counted by calendar period (`month`, `week`, `day`), `listQuotaSubjects` ranks its subjects by consumption, and `quotaSummary` counts them by mode:
+
+```yaml
+- run:
+    module: org-policies
+    function: listQuotaSubjects
+    parameters:
+      policy: quotas
+      name: user_budget
+      mode: blocked          # optional: only the subjects in this mode
+      order: desc            # desc (default) or asc
+      limit: 50              # 1 to 200
+      cursor: '{{next}}'     # next_cursor of the page before
+    output: page
+```
+
+```json
+{
+  "period": { "type": "month", "id": "2026-11", "reset_at": "2026-12-01T00:00:00.000Z" },
+  "subjects": [
+    { "subject": "user:u_123", "used": 181000000, "limit": 150000000, "percent": 120.7, "mode": "blocked",
+      "enabled": true, "source": "user:u_123", "resolved_at": "2026-11-29T18:02:11.000Z" }
+  ],
+  "next_cursor": "NTA"
+}
+```
+
+`quotaSummary` counts the subjects instead of listing them. Its `subjects` is therefore a number, where `listQuotaSubjects` returns a list:
+
+```yaml
+- run:
+    module: org-policies
+    function: quotaSummary
+    parameters:
+      policy: quotas
+      name: user_budget
+      period: 2026-11        # optional, the current period by default
+    output: summary
+```
+
+```json
+{
+  "period": { "type": "month", "id": "2026-11", "reset_at": "2026-12-01T00:00:00.000Z" },
+  "subjects": 1840,
+  "excluded": 12,
+  "by_mode": { "normal": 1700, "warning": 98, "degraded": 22, "blocked": 8 }
+}
+```
+
+`subjects` counts every subject of the period, the excluded included. `excluded` counts them apart, and `by_mode` counts the others: `normal`, the thresholds of the current quota, and any former mode a subject is still in. So `subjects` = `excluded` + the sum of `by_mode` (1840 = 12 + 1828).
+
+- **What the ranking shows is what the last consumption of each subject stored**: its limit, mode and `source`, resolved then (`resolved_at`). After a change of the policy, a subject shows its former limit until it consumes again. `getQuota` resolves one subject live.
+- **`period`**: the id of the current period (the default) or of the one before, the only ones the counters keep. Any other id gives an empty ranking.
+- A quota counted by `window` or without period has no common period: both functions fail with `ORG_QUOTA_NOT_RANKED`. Read its subjects one by one with `getQuota`.
+- The cursor is an offset: a subject whose rank changes between two pages may be seen twice or skipped.
+- **One period per ranking: the one of the organization level.** A member whose `role:`, `group:` or `user:` entry changes `period` or `tz` (for example interns counted by week under a monthly quota) is counted in another period, so they are neither in the ranking nor in the summary. `getQuota` reads them.
+- The counts by mode start with the counters written by this version. A counter of the current period written before enters them at its next consumption.
+
+### Through the API
+
+The same reads are API routes of the organization, for its admins and its users:
+
+| Route | Allowed when | Answer |
+|---|---|---|
+| `GET /v2/orgs/{org}/quotas/{product}/{policy}/{quota}/subjects` | `<product>:<policy>:read` or `:write`, a wildcard covering it (so the Owner), or an org API key holding one | `listQuotaSubjects` (query `mode`, `order`, `limit`, `cursor`, `period`) |
+| `GET …/{quota}/summary` | Same | `quotaSummary` (query `period`) |
+| `GET …/{quota}/subjects/{subject}` | Same, or the subject itself (`user:<own id>`) | `getQuota` for that subject, resolved live |
+| `GET /v2/me/quotas` | A user, in their active organization | `{ org, quotas: [{ product, policy, quota, …getQuota }] }`: the quotas the platform declares, in the current period of each, resolved live |
+
+```bash
+# The subjects in mode "blocked", then the counts by mode
+curl -H "Authorization: Bearer $TOKEN" \
+  "$API_URL/v2/orgs/acme/quotas/llm-gateway/quotas/user_budget/subjects?mode=blocked&limit=50"
+curl -H "Authorization: Bearer $TOKEN" \
+  "$API_URL/v2/orgs/acme/quotas/llm-gateway/quotas/user_budget/summary"
+```
+
+They answer the same bodies as `listQuotaSubjects` and `quotaSummary` above.
+
+### Declaring the quotas of a product
+
+`/v2/me/quotas` lists the quotas a **platform policy declares**, in a `quotas` field of its envelope (beside `merge` and `validator`, not in the document). The product declares them when it sets up its platform policy, with [`seedPlatformPolicy`](#seedplatformpolicy-the-platform-policy-of-a-product) at its import, or a super admin through the API:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $SUPER_ADMIN_TOKEN" -H "If-Match: 0" \
+  "$API_URL/v2/orgs/platform/policies/llm-gateway/quotas" \
+  -d '{ "quotas": ["user_budget"], "document": { "user_budget": { "enabled": true, "limit": 50000000, "period": { "type": "month" } } } }'
+```
+
+- Platform policies only: on an organization policy, `quotas` is refused with `422 QUOTAS_PLATFORM_ONLY`.
+- Each name must be a quota of the document, valid as `validateQuota` checks it, else `422 INVALID_QUOTAS` with the path (`quotas.0`, `document.user_budget.limit`…).
+- A declared quota is listed for every user, at `used: 0` before they consume it (in its highest mode at `limit: 0`). A quota the policy of the organization does not have (`source: null`) is left out, and so is a quota no platform policy declares. A quota that cannot be read at the moment is listed apart, the others still answered:
+
+```json
+{
+  "org": "acme",
+  "quotas": [{ "product": "llm-gateway", "policy": "quotas", "quota": "user_budget", "used": 12000000, "limit": 50000000, "mode": "normal", … }],
+  "unavailable": [{ "product": "voice", "policy": "quotas", "quota": "minutes", "error": "ORG_POLICY_UNAVAILABLE" }]
+}
+```
+
+`unavailable` is only there when some quota cannot be read, even every one: the route still answers 200. `ORG_POLICY_UNAVAILABLE`: its policy cannot be reached right now (read again a moment later). `ORG_QUOTA_INVALID`: the quota resolved for the user is invalid (an organization document or entry broke it), until an admin fixes it. The route answers `503` only when the quota counters (the rate-limit Redis) or the membership of the user cannot be read.
+
+The errors are those of the module, with an HTTP status: `ORG_POLICY_FORBIDDEN` (403), `ORG_QUOTA_INVALID`, `ORG_QUOTA_NOT_RANKED`, `ORG_POLICY_INVALID` (400), `ORG_QUOTA_UNAVAILABLE`, `ORG_POLICY_UNAVAILABLE` (503). `ORG_QUOTAS_TIMEOUT` (api-gateway, 5000 ms by default) bounds the read. The api-gateway reads the runtime with the platform's `INTERNAL_API_KEY`: set it on both services, or these routes answer 503.
+
+### Who counts, who reads
+
+| Function | Allowed when |
+|---|---|
+| `consumeQuota` | The workspace running **is the product**, and the organization can be read as for `get`. No other workspace can inflate or refund a counter |
+| `getQuota` | The workspace running is the product, or the subject is the user of the run (`user:<their id>`, from any workspace), or the user has a right on the policy entries (`<product>:<name>:read`…, as for `get`), or a privileged workspace |
+| `listQuotaSubjects`, `quotaSummary` | The workspace running is the product, or the user has a right on the policy entries, or a privileged workspace |
+
+Counters live in the runtime's rate-limit Redis (`RATE_LIMITS_STORAGE_*`, the contexts Redis when they are not set). The counter of a calendar period is kept until the end of the following period.
+
+<Warning>
+This Redis must run with `maxmemory-policy noeviction`: a Redis evicting keys under memory pressure resets quota counters in silence. The runtime logs a warning at startup when it reads another policy.
+</Warning>
+
+## seedPlatformPolicy: the platform policy of a product
+
+A product creates and updates its own platform policy (its defaults, merge rules, declared quotas and validator) from its DSUL, so that every instance where it is installed has it, without a super admin writing it by hand. Call it when the workspace is imported, for example from an automation triggered by `workspaces.imported`:
+
+```yaml
+- run:
+    module: org-policies
+    function: seedPlatformPolicy
+    parameters:
+      name: quotas
+      document:
+        user_budget:
+          enabled: false
+          limit: 50000000
+          unit: micro_usd
+          period: { type: month, tz: UTC }
+      merge: { mode: default, fields: { user_budget.period: locked } }
+      quotas: [user_budget]
+      validator: { workspaceSlug: llm-gateway }
+    output: seed
+```
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | Policy name. The product is always the slug of the workspace running: a workspace seeds only its own policies |
+| `document` | object | yes | The platform document: the product's defaults |
+| `merge` | object | no | Platform merge rules (`mode`, `fields`) |
+| `quotas` | string[] | no | Quotas the policy declares, listed by `/v2/me/quotas` |
+| `validator` | object | no | `{ workspaceSlug, automationSlug? }`, which must be the workspace running. None by default: declare it once its `org-policy-validate` automation exists, otherwise every organization write of the policy answers 503 |
+
+Returns `{ action, version }`, `action` being:
+
+| Action | When |
+|---|---|
+| `created` | The platform policy did not exist |
+| `updated` | The parameters differ from the policy, which only seeds ever wrote |
+| `unchanged` | The parameters match the policy: nothing is written, no event is emitted |
+| `skipped` | Someone else (a super admin) wrote the policy last: it is left as is |
+
+A platform policy a super admin edited is **never overwritten** by a later version of the product. To give it back to the product, a super admin deletes it (`DELETE /v2/orgs/platform/policies/<product>/<name>`): the next seed creates it again. Every write is conditioned on the version read, so two runtime pods seeding at once create the policy once.
+
+Only a workspace the instance lists in `PRIVILEGED_WORKSPACES` with `orgPolicies.seed` can seed, and only the policies listed there; any other answers `ORG_POLICY_FORBIDDEN`:
+
+```json
+{ "llm-gateway": { "orgPolicies": { "seed": ["llm-gateway/quotas"] } } }
+```
+
+`<product>/*` allows every policy of the product. The default value of `PRIVILEGED_WORKSPACES` already holds this entry for `llm-gateway`, and `capabilities/servers` for `capabilities` (the [switch of built-in capabilities](/products/ai-governance/capabilities#switching-a-built-in-off-for-your-organization)); an instance that sets the variable adds them to its own value. A malformed `document`, `merge`, `quotas` or `validator` answers `ORG_POLICY_INVALID`, with the path the API refused; an unreachable API answers `ORG_POLICY_UNAVAILABLE`, so a later import can seed again.
+
+## Errors
+
+Errors carry a code in `details.code`, so the automation can choose its fallback:
+
+| Code | When |
+|---|---|
+| `ORG_POLICY_FORBIDDEN` | Not a member of the organization read, no right on the entries asked for, `subject` is not a member, or `seedPlatformPolicy` from a workspace without `orgPolicies.seed` for that policy |
+| `ORG_POLICY_UNAVAILABLE` | The API cannot be reached and nothing is in cache, or the membership of the user read cannot be checked |
+| `ORG_POLICY_INVALID` | Missing or malformed parameter (`name`, `product`, `subject`, `key`), or a platform policy `seedPlatformPolicy` cannot write (the message gives the path) |
+| `ORG_QUOTA_INVALID` | Quotas: `limit`, `order`, `cursor` or `period` malformed, `consume` is not an integer, the subject is malformed (`agent:` subjects are not supported yet), or the effective quota is invalid (the message gives the path) |
+| `ORG_QUOTA_NOT_RANKED` | Quotas: a ranking or a summary of a quota counted by `window` or without period |
+| `ORG_QUOTA_UNAVAILABLE` | Quotas: the rate-limit Redis cannot be reached, is deactivated (`RATE_LIMITS_STORAGE_HOST=deactivated`), or does not answer within 2 s. A disconnected Redis counts nothing; a connection still open but stuck may still count the consumption once it answers again, so a retry may count twice |
+
+```yaml
+- run:
+    module: org-policies
+    function: get
+    parameters:
+      name: quotas
+    onError: continue
+    output: policy
+- conditions:
+    '{{policy.details.code}} == "ORG_POLICY_UNAVAILABLE"':
+      - set:
+          name: limit
+          value: 100 # the product's own default
+    default:
+      - set:
+          name: limit
+          value: '{{policy.effective.limit}}'
+```
+
+## Cache and delays
+
+The runtime keeps the organization level of a policy, and the entries each subject needs (its role, groups and user, one key at a time, a missing one remembered as missing), in memory (60 s) and in Redis (5 min, pushed back while the value is read, at most 1 h after it was read from the API). It drops them as soon as a policy, an entry, the platform layer or the organization (its plan) changes. A change is therefore seen by the next read, a few hundred milliseconds after the write. When the API is unreachable, the last copy known by the runtime is served, even past its delay.
+
+| Variable | Default | Description |
+|---|---|---|
+| `ORG_POLICIES_CACHE_TTL` | `300` | Redis delay, in seconds |
+| `ORG_POLICIES_MEMORY_MAX_BYTES` | `33554432` (32 MB) | Memory budget of each runtime worker for the policies, the least recently read going first |

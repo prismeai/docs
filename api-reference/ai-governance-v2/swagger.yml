@@ -33,9 +33,11 @@ tags:
     description: Organization listing and audit logs.
   - name: Hooks
     description: |
-      File policies (`client` hooks on `before_upload`) that the browser
-      applies before uploads from the chat, Knowledge, the Builder and CSV
-      imports, at the platform and organization levels. Only `client` targets go through this API; server-side
+      File policies (`client` hooks) that the browser applies before uploads
+      from the chat, Knowledge, the Builder and CSV imports (`before_upload`),
+      at the platform and organization levels. A policy that also lists
+      `after_file_parse` is applied by Knowledge when it indexes a document.
+      Only `client` targets go through this API; server-side
       (`http` / `workspace`) hooks stay in each product's configuration and,
       for an organization, in its settings written by the org owner.
 paths:
@@ -297,15 +299,19 @@ paths:
     get:
       tags: [Hooks]
       operationId: getClientHooks
-      summary: Platform file policies for the browser upload gate
+      summary: Platform file policies for an event
       description: |
-        Returns the platform-level `client` hooks the browser applies before
-        an upload: enabled ones (or `immutable`, which are always applied),
-        listening to `before_upload`, with a non-empty `policy`, reduced to
-        the fields the upload gate reads. Open to any signed-in session.
-        Organization hooks reach the browser with the user's session. An
-        anonymous session is served only within an organization that enables
-        anonymous access.
+        Returns the platform-level `client` hooks listening to `event`
+        (`before_upload` by default): enabled ones (or `immutable`, which are
+        always applied), with a `policy`, reduced to the fields the policy
+        evaluators read. Open to any signed-in session. Organization hooks
+        reach the browser with the user's session. An anonymous session is
+        served only within an organization that enables anonymous access.
+
+        A trusted workspace may also pass `org_slug`: the answer then carries
+        that organization's client hooks in `org_hooks`. `org_slug` and an
+        `event` other than `before_upload` are reserved to trusted
+        workspaces; any other caller gets 403 `TRUSTED_WORKSPACE_REQUIRED`.
 
         The browser treats a `404` as "no platform policy". On a server or
         network error, a timeout or a malformed answer, it reuses the answer
@@ -313,19 +319,43 @@ paths:
         it blocks uploads (fail closed).
       security:
         - BearerAuth: []
+      parameters:
+        - in: query
+          name: event
+          required: false
+          schema:
+            type: string
+            enum: [before_upload, after_file_parse]
+            default: before_upload
+          description: Event the returned hooks listen to. A value other than `before_upload` is honored only for a trusted workspace.
+        - in: query
+          name: org_slug
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+            pattern: '^[\w.-]*[\w-][\w.-]*$'
+          description: Organization whose client hooks are returned in `org_hooks`. Honored only for a trusted workspace.
       responses:
         '200':
           description: Platform client hooks, possibly empty.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/HooksList' }
+              schema: { $ref: '#/components/schemas/ClientHooksView' }
+        '400':
+          description: Invalid `event` or `org_slug`.
         '401':
           description: Authentication required.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/HooksError' }
         '403':
-          description: '`ANONYMOUS_NOT_ALLOWED` - an anonymous session outside an organization that enables anonymous access.'
+          description: '`ANONYMOUS_NOT_ALLOWED` - an anonymous session outside an organization that enables anonymous access; `TRUSTED_WORKSPACE_REQUIRED` - `org_slug` or an `event` other than `before_upload` from a caller that is not a trusted workspace.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HooksError' }
+        '502':
+          description: '`ORG_READ_FAILED` - the organization of `org_slug` could not be read. An organization that does not exist is not an error: `org_hooks` comes back empty.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/HooksError' }
@@ -2387,6 +2417,38 @@ components:
           type: array
           items: { $ref: '#/components/schemas/ClientHook' }
 
+    ClientHooksView:
+      type: object
+      required: [hooks]
+      properties:
+        hooks:
+          type: array
+          description: Platform hooks.
+          items: { $ref: '#/components/schemas/ClientHook' }
+        org_hooks:
+          type: array
+          description: Every client hook of the `org_slug` organization, whatever its events, policy or `enabled` field (an org hook overrides the platform hook with the same id before any filter, as in the browser; the caller filters after merging). Present only when `org_slug` is honored.
+          items: { $ref: '#/components/schemas/OrgClientHook' }
+
+    OrgClientHook:
+      type: object
+      description: A client hook as stored in the org settings, which have writers other than this API - `events` may be any, `policy` empty or malformed; the caller filters and evaluates.
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+        events: { type: array, items: { type: string } }
+        enabled: { type: boolean }
+        immutable: { type: boolean }
+        on_error: { type: string, enum: [allow, deny] }
+        target:
+          type: object
+          properties:
+            type: { type: string, enum: [client] }
+            policy: {}
+            applies_to: { type: array, items: { type: string } }
+            mip_tenant_id: { type: string }
+            on_unreadable: { type: string }
+
     HooksPutInput:
       type: object
       required: [hooks]
@@ -2410,14 +2472,19 @@ components:
           maxLength: 256
         events:
           type: array
-          description: Exactly `[before_upload]`.
-          items: { type: string, enum: [before_upload] }
+          minItems: 1
+          description: '`before_upload` (browser) and/or `after_file_parse` (indexing by Knowledge).'
+          items: { type: string, enum: [before_upload, after_file_parse] }
         enabled:
           type: boolean
           default: true
         immutable:
           type: boolean
           description: Locks this id against lower levels; a locked hook is applied even when `enabled` is false.
+        on_error:
+          type: string
+          enum: [allow, deny]
+          description: At indexing, what a failed evaluation does for the files this hook covers. Absent = `deny`.
         target: { $ref: '#/components/schemas/ClientHookTarget' }
 
     ClientHookTarget:
@@ -2494,3 +2561,7 @@ components:
         hook_id:
           type: string
           description: Hook the error is about, when known.
+        errors:
+          type: array
+          items: { type: string }
+          description: Every problem the file policy validator found, on its `VALIDATION_ERROR`.
