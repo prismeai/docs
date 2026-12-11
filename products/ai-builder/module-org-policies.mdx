@@ -213,6 +213,26 @@ Each `consumeQuota` call that crosses at least one threshold emits one `quotas.t
 
 The product may emit its own business event as well.
 
+### quotas.consumed
+
+Each `consumeQuota` call that changes a counter emits one `quotas.consumed` event in the product workspace, one per subject and quota. These events are the history of the quotas, and what [restores their counters](#restoring-the-counters). Nothing is emitted for a read (`consume: 0`, `getQuota`) nor for a refund of a counter already at 0. Automations cannot emit it, and none is triggered by it:
+
+```json
+{
+  "orgSlug": "acme", "product": "llm-gateway", "policy": "quotas", "quota": "user_budget",
+  "subject": "user:u_123", "delta": 1200000, "used": 41200000, "limit": 50000000,
+  "enabled": true, "mode": "warning", "source": "group:sales",
+  "period": { "type": "month", "id": "2026-12" },
+  "periodStart": "2026-12-01T00:00:00.000Z", "resetAt": "2027-01-01T00:00:00.000Z"
+}
+```
+
+- `delta` is the change of the counter: `used` after minus `used` before. A refund is negative, stopped at 0, so the deltas of a period always sum to its counter.
+- `limit` is absent when the quota has no limit: `0` is a limit, which blocks.
+- `periodStart` and `resetAt` are absent for a period `none`.
+- The event is sent without being awaited: a broker failure is logged and the consumption still answers, the history then misses that event.
+- Events searches aggregate it under `aggPayload.quotaConsumed.*` (`subject`, `delta`, `period.id`…), apart from the fields of the workspace's own events.
+
 ### validateQuota
 
 `validateQuota` checks a quota value without reading anything, and needs no right. A product's policy validator webhook can return its answer as is:
@@ -297,6 +317,7 @@ The same reads are API routes of the organization, for its admins and its users:
 | `GET …/{quota}/summary` | Same | `quotaSummary` (query `period`) |
 | `GET …/{quota}/subjects/{subject}` | Same, or the subject itself (`user:<own id>`) | `getQuota` for that subject, resolved live |
 | `GET /v2/me/quotas` | A user, in their active organization | `{ org, quotas: [{ product, policy, quota, …getQuota }] }`: the quotas the platform declares, in the current period of each, resolved live |
+| `GET …/{quota}/history` | Same as `…/subjects/{subject}` with `subject`, same as `…/subjects` without | The consumptions over time, read from the `quotas.consumed` events (query `subject`, `interval`, `from`, `to`, `tz`) |
 
 ```bash
 # The subjects in mode "blocked", then the counts by mode
@@ -307,6 +328,29 @@ curl -H "Authorization: Bearer $TOKEN" \
 ```
 
 They answer the same bodies as `listQuotaSubjects` and `quotaSummary` above.
+
+#### History of a quota
+
+The counters keep the current period and the one before. The history reads the `quotas.consumed` events instead, whatever the period of the quota: the sum of the consumptions by `day` (default), `week` or `month`, refunds deducted, for every subject of the organization or one (`subject`).
+
+```bash
+# A member's consumption by day over the last 30 days
+curl -H "Authorization: Bearer $TOKEN" \
+  "$API_URL/v2/orgs/acme/quotas/llm-gateway/quotas/user_budget/history?subject=user:u_123"
+```
+
+```json
+{
+  "interval": "day", "tz": "Europe/Paris",
+  "from": "2026-11-11T23:00:00.000Z", "to": "2026-12-11T10:00:00.000Z",
+  "buckets": [{ "start": "2026-12-10T23:00:00.000Z", "delta": 3400000, "events": 12, "subjects": 1 }, …]
+}
+```
+
+- **Intervals** are cut in `tz` (an IANA zone), by default the one of the quota's period at the organization level, else UTC, so that a month of the history matches the counter of that month.
+- **By default**, the last 30 days, 12 weeks or 12 months, whole, the current one included. With `from` and `to`, at most 400 intervals: a longer span takes a larger interval.
+- Every interval is listed, the empty ones at 0. `subjects` counts the subjects which consumed in the interval (approximate past a few thousands).
+- `RATE_LIMIT_QUOTA_HISTORY` (api-gateway, 40 per user and minute by default) bounds the calls: each one aggregates the events of the product.
 
 ### Declaring the quotas of a product
 
@@ -347,6 +391,29 @@ Counters live in the runtime's rate-limit Redis (`RATE_LIMITS_STORAGE_*`, the co
 <Warning>
 This Redis must run with `maxmemory-policy noeviction`: a Redis evicting keys under memory pressure resets quota counters in silence. The runtime logs a warning at startup when it reads another policy.
 </Warning>
+
+### Restoring the counters
+
+The counters live in Redis only. When that Redis is lost, emptied or replaced, the runtime rebuilds them from the `quotas.consumed` events, without an operator:
+
+- The runtime sets a key, `runtime:quota-sentinel`, once the counters are known to be there. Each pod checks it at startup, then every minute.
+- When it is missing, one pod takes a lock and restores every period still running (not reset yet, or without period) of every declared quota, then sets the key again. The other pods wait for the next minute and find the key.
+- A counter is set to what its events sum to, or to the last counter they carry when an event was lost, and is **never lowered**: a subject who consumed since the loss keeps what was counted. Its mode and the ranking of its period are rebuilt with it.
+- A failed restoration (events or api-gateway out of reach) leaves the key missing: the next minute tries again. A new platform misses the key too, finds nothing to restore, and sets it (one warning in the logs).
+
+Operators can run it again, or for a target, with the internal route of the runtime (not exposed by the api-gateway):
+
+```bash
+curl -X POST -H "x-prismeai-api-key: $INTERNAL_API_KEY" -H "Content-Type: application/json" \
+  "http://prismeai-runtime:3003/sys/quotas/restore" \
+  -d '{ "org": "acme", "product": "llm-gateway", "policy": "quotas", "quota": "user_budget" }'
+```
+
+Each field is optional, and `period` targets a period id (`2026-12`) instead of every period running. The answer counts what was done: `{ quotas, subjects, events, restored, mismatches }`. `mismatches` counts the subjects whose events do not sum to their last counter (an event lost at emission). A second run changes nothing. `409 ORG_QUOTA_RESTORING` while another restoration runs; the route answers once the restoration is over, which may outlast the timeout of an ingress on a large platform (its result is logged anyway).
+
+- **What is restored**: the consumptions counted since this version, which emits the events. Consumptions of the last few seconds before a restoration, not indexed yet, may be missed.
+- **Requirements**: `INTERNAL_API_KEY`, the same on the api-gateway and the events service. The runtime reads the events through the api-gateway (`POST /v2/quotas/{product}/{policy}/{quota}/consumptions`, reserved to the runtime's service user), which reads the events service with that key. `ORG_QUOTA_CONSUMPTIONS_TIMEOUT` (api-gateway, 120000 ms by default) bounds each page.
+- **Upgrade**: deploy the events service first, then the api-gateway, then the runtime. An event stored by an older events service is not aggregated.
 
 ## seedPlatformPolicy: the platform policy of a product
 
