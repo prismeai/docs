@@ -2547,10 +2547,9 @@ paths:
         Tokens, cost, carbon and message count for one conversation,
         aggregated from each turn's `task.metadata.usage` (the same source
         as the per-message usage shown in chat, so per-message lines always
-        sum to these totals). Broken down per model in `by_model`, an array
-        because model names contain dots. A turn counts under the model that
-        answered it (`usage.served_model`), not the one requested: an agent on
-        `auto` shows the models routing chose.
+        sum to these totals). Broken down in `by_model` per model that served
+        the turn (the gateway's `served_model`; `auto` only for turns recorded
+        before it existed), an array because model names contain dots.
 
         Self-scoped: a user only reads their own conversation. Privileged
         and trusted-monitoring callers may read any user's conversation of
@@ -3079,6 +3078,89 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/agents/{agentId}/stream-interruptions:
+    post:
+      tags:
+        - Messages
+      operationId: reportStreamInterruption
+      summary: Report a broken reply stream
+      description: |
+        Telemetry sent by the chat when the SSE stream of a reply breaks in the
+        browser, and while it recovers. Emits
+        `analytics.chat.stream_interrupted` and stores nothing. The payload is
+        ids and numbers only, never message content.
+
+        One break sends several traces: `entered` when recovery starts,
+        `declined` when the break came before the first identifying frame (no
+        task or conversation id to recover from), and `outcome` when recovery
+        ends.
+
+        Requires read access to the agent. Rate limited per user, 30 calls per
+        60 seconds by default (`config.rateLimits.streamInterruptions`). The
+        limit stays on when the product rate limits are off; only `enabled:
+        false` turns it off. Callers send it fire-and-forget: a 429 changes
+        nothing for them.
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StreamInterruptionInput'
+      responses:
+        '200':
+          description: Trace recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    enum:
+                      - true
+        '400':
+          description: Validation error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Forbidden.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Agent not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '405':
+          description: '`METHOD_NOT_ALLOWED`: only POST is supported.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: '`RATE_LIMITED`, with `details.retryAfter`.'
           content:
             application/json:
               schema:
@@ -7421,7 +7503,6 @@ components:
                 properties:
                   model:
                     type: string
-                    description: The model that answered these turns.
         meta:
           type: object
           properties:
@@ -8538,6 +8619,106 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/MessagePart'
+    StreamInterruptionInput:
+      type: object
+      description: One trace of a broken reply stream. Every duration is in milliseconds and measured to the break itself, so a late `outcome` trace still says when the stream died.
+      required:
+        - phase
+        - surface
+      properties:
+        phase:
+          type: string
+          enum:
+            - entered
+            - declined
+            - outcome
+          description: '`entered`: recovery started. `declined`: no task or conversation id yet, recovery cannot run. `outcome`: how recovery ended.'
+        surface:
+          type: string
+          enum:
+            - chat
+            - secure-chat
+            - playground
+            - embed-chat
+        kind:
+          type: string
+          enum:
+            - transport
+            - http
+          description: A network-level break, or an HTTP error status.
+        http_status:
+          type: integer
+          minimum: 0
+        task_id:
+          type: string
+          maxLength: 64
+        context_id:
+          type: string
+          maxLength: 64
+        correlation_id:
+          type: string
+          maxLength: 64
+        elapsed_ms:
+          type: integer
+          minimum: 0
+          description: From the send to the break.
+        since_first_frame_ms:
+          type: integer
+          minimum: 0
+          description: From the first bytes received to the break. Absent when none arrived.
+        since_last_frame_ms:
+          type: integer
+          minimum: 0
+          description: From the last bytes received to the break. Absent when none arrived.
+        recovery_ms:
+          type: integer
+          minimum: 0
+        attempts:
+          type: integer
+          minimum: 0
+          description: Conversation fetches made by the recovery.
+        outcome:
+          type: string
+          enum:
+            - recovered
+            - exhausted
+            - gone
+            - aborted
+        reason:
+          type: string
+          enum:
+            - timeout
+            - attempts
+            - failures
+            - superseded
+          description: Why recovery was exhausted, or `superseded` when a newer send aborted it.
+        turn_state:
+          type: string
+          enum:
+            - working
+            - completed
+            - failed
+            - canceled
+            - rejected
+            - input-required
+            - unknown
+          description: State of the recovered turn. A recovered turn may still have failed.
+        client_cause:
+          type: string
+          enum:
+            - none
+            - offline
+            - suspended
+          description: The browser's own read of the break over the stream's lifetime. `suspended` (machine asleep or page frozen) wins over `offline`. Absent when nothing watched the stream.
+        offline_ms:
+          type: integer
+          minimum: 0
+          description: Time spent offline since the send. Absent when none.
+        page_visibility:
+          type: string
+          enum:
+            - visible
+            - hidden
     MessageSendInput:
       type: object
       required:

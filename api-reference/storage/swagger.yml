@@ -56,6 +56,7 @@ paths:
       tags:
       - Knowledge Bases
       summary: Create a knowledge base
+      description: Requires the `storage:vector_stores:create` permission; `storage:vector_stores:write` only lets the caller edit knowledge bases. A missing permission answers 403.
       security:
       - BearerAuth: []
       requestBody:
@@ -119,7 +120,23 @@ paths:
                       type: string
                 agent_id:
                   type: string
-                  description: Binds the store to an agent (conversation scope).
+                  description: |
+                    Binds the store to an agent (conversation scope). Honoured
+                    only on a call signed by a trusted workspace (Agent
+                    Factory), which is then authorized for the agent rather
+                    than against the caller's own Knowledge rights; ignored
+                    otherwise, and the store is the caller's.
+                owner_org_slug:
+                  type: string
+                  maxLength: 128
+                  description: |
+                    Organization of an agent-owned store. Honoured only on a
+                    create signed by a trusted workspace with `agent_id`;
+                    ignored otherwise, where the caller's active organization
+                    is used. Governance caps are read from this organization;
+                    the default embedding model is not: llm-gateway resolves
+                    it from the caller's session organization, so pass
+                    `embedding.model` to pin it.
                 expires_after:
                   type: object
                   additionalProperties: true
@@ -149,18 +166,20 @@ paths:
           description: |
             Provisioning failure - `INDEX_CREATION_FAILED` (vector index)
             or `CRAWLER_INIT_FAILED` (crawler). Nested `Error` envelope.
+            For `INDEX_CREATION_FAILED`, `message` is plain text without
+            the engine's refusal.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '507':
           description: |
-            `CAPACITY_EXCEEDED` - the vector cluster has temporarily reached
-            its capacity (shard limit, disk flood-stage watermark or
-            create-index block), so no new knowledge base can be created.
-            Existing knowledge bases keep working. Retry later. Nested
-            `Error` envelope; `message` is a plain sentence that can be
-            shown to the user.
+            `CAPACITY_EXCEEDED` - the vector engine refused the index
+            because the platform has temporarily reached its capacity
+            (shard limit, disk full). Every creation fails until capacity
+            is freed; existing knowledge bases keep working. `message` is
+            plain English without the engine's refusal; a UI translates
+            the code. Nested `Error` envelope.
           content:
             application/json:
               schema:
@@ -481,6 +500,13 @@ paths:
           `filename`, `mime_type`, `bytes`), schedule a fresh indexing
           run, **200**.
 
+        The connector tags `connection_id`, `capability_id`,
+        `resource_uri` and `revision` are written by the Knowledge Sync
+        workspace only. From any other caller a `connector_document` is
+        refused (`403 CONNECTOR_DOCUMENT_RESERVED`, below), and on any
+        other document those tags are dropped when it is new and kept
+        as stored when it exists.
+
         `fetch_url` is used for the indexing run the call triggers and
         is never persisted. For `native_file_id` sources storage mints
         short-lived fetch URLs itself.
@@ -495,7 +521,9 @@ paths:
 
         Connector sync = repeat this call per document per cycle with
         the same `source_url` and a fresh `fetch_url` (or inline
-        `content` when the provider has no fetchable URL).
+        `content` when the provider has no fetchable URL). Connector
+        documents are reserved to a connection's synchronization
+        (`403 CONNECTOR_DOCUMENT_RESERVED` otherwise).
 
         Requires `editor`+ on the knowledge base.
       security:
@@ -536,17 +564,69 @@ paths:
           $ref: '#/components/responses/Error401'
         '403':
           description: |
-            No write access to the knowledge base (`FORBIDDEN`), a `before_file_ingest` hook refused the content (`HOOK_REJECTED`), or the request names a native file of the storage workspace (`native_file_id`, or a `source_url` / `fetch_url` pointing at one) that the caller did not upload (`FILE_ACCESS_DENIED`, nothing written, no share link created): only the uploader may add their file.
+            Authentication present, authorization denied.
+            - `FORBIDDEN` - the caller lacks `editor`+ on the knowledge base.
+            - `HOOK_REJECTED` - an external content hook blocked ingestion.
+            - `FILE_ACCESS_DENIED` - the request names a native file of the
+              storage workspace (`native_file_id`, or a `source_url` /
+              `fetch_url` pointing at one) that the caller did not upload
+              (nothing written, no share link created): only the uploader
+              may add their file.
+            - `CONNECTOR_DOCUMENT_RESERVED` - only a connection's
+              synchronization may create a `connector_document`, refresh an
+              existing one (whatever `source_type` the call declares), or
+              post a `source_url` / `fetch_url` under
+              `https://mcp-resource.invalid/`, the URLs it names its
+              documents with.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                forbidden:
+                  value:
+                    error:
+                      code: FORBIDDEN
+                      message: Caller is not allowed to access this resource.
+                hook_rejected:
+                  summary: An external content hook blocked ingestion (sync)
+                  value:
+                    error:
+                      code: HOOK_REJECTED
+                      message: Rejected by policy.
+                      details:
+                        document_id: vsf_0123456789abcdef
+                        blocked_by: hook_pii_filter
+                        public_rejection_reason: ''
+                file_access_denied:
+                  value:
+                    error:
+                      code: FILE_ACCESS_DENIED
+                      message: You can only add files you uploaded
+                connector_document_reserved:
+                  value:
+                    error:
+                      code: CONNECTOR_DOCUMENT_RESERVED
+                      message: Connector documents can only be written by a connection's synchronization
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          description: |
+            `CONNECTOR_SOURCE_CONFLICT` - a connection's synchronization
+            posted a connector document whose source is already held by a
+            document of another type. That document is left as it is
+            (`error.details.document_id`); the synchronization can write
+            the connector document once it is deleted.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
               example:
                 error:
-                  code: FILE_ACCESS_DENIED
-                  message: You can only add files you uploaded
-        '404':
-          $ref: '#/components/responses/Error404'
+                  code: CONNECTOR_SOURCE_CONFLICT
+                  message: A document that was not written by a connection's synchronization already uses this source; delete it to let the synchronization write it
+                  details:
+                    document_id: vsf_0123456789abcdef
         '415':
           description: |
             The file's type is one the parsers do not read (`UNSUPPORTED_FILE_TYPE`). An untyped file (`application/octet-stream` or no type) is first typed by its filename extension. Web pages are not checked. The ingestible formats are listed by `GET /v1/supported_formats`.
@@ -741,6 +821,13 @@ paths:
         new indexing status). `remote_file` and `connector_document`
         tags are refreshed by the producer's next upsert instead. An
         unchanged `tags` object is a no-op.
+
+        The connector tags (`connection_id`, `capability_id`,
+        `resource_uri`, `revision`) are written by the Knowledge Sync
+        workspace only: whatever another caller sends for them, each
+        keeps its stored value, and one the document does not carry
+        stays absent. Other tags are saved, on a `connector_document`
+        until the synchronization's next refresh rewrites `tags`.
       security:
       - BearerAuth: []
       requestBody:
@@ -791,7 +878,8 @@ paths:
         is kept.
         Requires `editor`+ **and** document ownership - a
         non-owner, non-admin editor deleting a document they do not own
-        gets `403 FORBIDDEN`.
+        gets `403 FORBIDDEN`. Admin here is the base's owner, an
+        organization admin, or an `admin` share.
       security:
       - BearerAuth: []
       requestBody:
@@ -892,8 +980,9 @@ paths:
           and a `resync` object; the document switches to `in_progress`
           within seconds, when the connection re-sends it, and is
           indexed with the saved override - now and at every later
-          synchronization. Only the connection's owner can trigger it
-          (`409 CONNECTOR_RESYNC_OWNER_ONLY` otherwise; the override
+          synchronization. Only someone who manages the connection - its
+          owner, or anyone who may write into the knowledge base it feeds -
+          can trigger it (`409 CONNECTOR_RESYNC_OWNER_ONLY` otherwise; the override
           stays saved and applies at the next synchronization). While
           the connection synchronizes, the resynchronization is queued
           behind it (`resync.queued: true`) rather than refused.
@@ -941,8 +1030,8 @@ paths:
             Re-indexing queued; document returned with `status: in_progress`.
             For a connector document, the document is returned as it was,
             with `resync: {connection_id, sync_id, queued}`: its connection
-            re-sends it and it switches to `in_progress` within seconds, or
-            once the running synchronization ends when `queued` is true.
+            re-sends it and it switches to `in_progress` within seconds or,
+            when `queued` is true, once the running synchronization ends.
           content:
             application/json:
               schema:
@@ -973,10 +1062,11 @@ paths:
             override sent in the request is saved in every case and applies
             at the connection's next synchronization; the document is not
             re-dispatched.
-            - `CONNECTOR_RESYNC_OWNER_ONLY` - only the owner of the
-              connection can trigger its synchronization.
+            - `CONNECTOR_RESYNC_OWNER_ONLY` - the caller neither owns nor
+              manages the connection (managing it takes write access to the
+              knowledge base it feeds).
             - `CONNECTOR_RESYNC_IDENTITY_REQUIRED` - no user in an
-              organization session (e.g. an API key) to check ownership
+              organization session (e.g. an API key) to check access
               against.
             - `CONNECTOR_SYNC_IN_PROGRESS` - the connection is synchronizing
               and the resynchronization could not be queued; retry once it
@@ -996,7 +1086,7 @@ paths:
                   value:
                     error:
                       code: CONNECTOR_RESYNC_OWNER_ONLY
-                      message: Only the owner of the connection this document comes from can re-synchronize it now. Your settings were saved and will apply at the connection's next synchronization.
+                      message: Only the owner of the connection this document comes from, or someone who may write into the knowledge base it feeds, can re-synchronize it now. Your settings were saved and will apply at the connection's next synchronization.
         '429':
           $ref: '#/components/responses/Error429'
         '502':
@@ -1748,6 +1838,13 @@ paths:
         pattern: ^vs_[A-Za-z0-9-]+$
         maxLength: 128
       description: Knowledge base id. Legacy physical prefix `vs_` (the `kb_` rename is deferred).
+    - name: agent_id
+      in: query
+      required: false
+      schema:
+        type: string
+        maxLength: 128
+      description: Agent the call is made for. Honoured only on a call signed by a trusted workspace (Agent Factory), which then reaches the agent's own base from any organization.
     post:
       operationId: knowledgeBaseMcp
       tags:
@@ -2613,6 +2710,9 @@ paths:
       tags:
       - Skills
       summary: Update a skill
+      description: |
+        The skill's creator, an organization admin for a skill of their
+        own organization, or a platform admin; anyone else gets `404`.
       security:
       - BearerAuth: []
       requestBody:
@@ -2641,6 +2741,9 @@ paths:
       tags:
       - Skills
       summary: Delete a skill
+      description: |
+        The skill's creator, an organization admin for a skill of their
+        own organization, or a platform admin; anyone else gets `404`.
       security:
       - BearerAuth: []
       responses:
@@ -3032,6 +3135,21 @@ components:
           - trusted_workspace
           - null
           nullable: true
+        direct_role:
+          type: string
+          enum:
+          - owner
+          - admin
+          - editor
+          - reader
+          - null
+          nullable: true
+          description: |
+            Best role the caller holds through a share given to them
+            personally or to their organization - groups and admin passes
+            left out. It is what a delegated run on the caller's behalf (a
+            scheduled sync, no session) is granted. `owner` for the creator,
+            null when no such share reaches the caller.
         processing:
           $ref: '#/components/schemas/Processing'
         crawl_settings:
@@ -3389,10 +3507,10 @@ components:
             SOURCE_UNAVAILABLE` signals a dangling reference (e.g. the
             native file was deleted out-of-band - native files emit no
             lifecycle events, so this surfaces at the next fetch).
-            `code: CAPACITY_EXCEEDED` means the vector cluster refused
-            the write because it has temporarily reached its capacity
-            (for instance its disk flood-stage watermark); reindex the
-            document once capacity is back.
+            `code: CAPACITY_EXCEEDED` means the vector engine refused the
+            chunks because the platform has temporarily reached its
+            capacity (disk full); `message` is plain English without the
+            engine's refusal, and a reindex later can succeed.
           properties:
             code:
               type: string
@@ -3534,8 +3652,10 @@ components:
         `source_type` is optional: inferred `uploaded_file` when
         `native_file_id` is present (a conflicting explicit value is a
         `400`); defaults to `web_page` for a bare URL. Pass
-        `remote_file` explicitly for non-HTML document bytes at a URL,
-        and `connector_document` from connectors.
+        `remote_file` explicitly for non-HTML document bytes at a URL.
+        `connector_document` is reserved to a connection's
+        synchronization: from any other caller it answers
+        `403 CONNECTOR_DOCUMENT_RESERVED`.
       properties:
         source_type:
           type: string
@@ -3583,7 +3703,8 @@ components:
           writeOnly: true
           description: |
             Inline document content for `source_type: connector_document`
-            when the provider exposes no fetchable URL. Plain text, or a
+            (a connection's synchronization only) when the provider
+            exposes no fetchable URL. Plain text, or a
             `data:` URL for binary bytes. Takes precedence over
             `fetch_url`; storage copies it into its own files registry
             before indexing. Write-only, never returned.
@@ -3627,6 +3748,17 @@ components:
         expires_at:
           type: integer
           description: Unix seconds.
+        rights_capability_ids:
+          type: array
+          items:
+            type: string
+          description: |
+            Catalog ids of the connectors that may decrypt a protected
+            attachment with the uploader's own credential. Honoured only
+            on a request signed by a trusted workspace (agent-factory) for
+            `scope: conversation`; a re-post by anyone else withdraws the
+            ids recorded on the document. Ids that are not URL-safe are
+            dropped, duplicates removed, and the first 32 kept.
         tags:
           type: object
           additionalProperties: true

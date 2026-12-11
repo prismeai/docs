@@ -1,4 +1,4 @@
-openapi: '3.0.3'
+openapi: 3.0.3
 info:
   version: 1.0.0
   title: LLM Gateway API
@@ -52,7 +52,8 @@ tags:
 paths:
   /v1/chat/completions:
     post:
-      tags: [Completions]
+      tags:
+        - Completions
       operationId: createChatCompletion
       summary: Create a chat completion
       description: |
@@ -66,15 +67,33 @@ paths:
         (same shape as `ChatCompletionResponse`) carrying the assembled message,
         `finish_reason` and `usage`. Provider-native stream shapes
         (Anthropic, Bedrock, Vertex) are normalised to OpenAI deltas before
-        being forwarded. Provider errors mid-stream are emitted as a synthetic
-        chunk carrying an `error` object and a `content` fallback message,
-        followed by `[DONE]`.
+        being forwarded. A stream that fails is ended by a synthetic chunk
+        carrying an `error` object (`message`, `code`, `provider`, `model`,
+        `details`) and a `content` fallback message (`Error: <message>`), followed
+        by `[DONE]`: a provider error before or during the stream (`code` is the
+        provider's, e.g. `overloaded_error`, `throttlingException`;
+        `StreamReadError` for a dropped connection, `ProviderStreamError` for a
+        provider error without a code), or a stream that stops before the
+        provider's final frame (`code: IncompleteStream`,
+        `details: {streamed_chars, tool_calls, elapsed_ms}`). Neither that chunk
+        nor the final `chat.completion` frame of a failed stream has a
+        `finish_reason`. A request the caller cancels is not an error: no error
+        chunk.
 
         **Failover.** When the requested model was attempted and failed, and a
         fallback answered instead (governance failover mapping merged with
         `fallback_models`), the switch is reported as
         `failover: { from_model, to_model }` on the response body, or on the
         first forwarded chunk when streaming.
+
+        **Served model and routing.** Every successful answer reports
+        `served_model`, the catalogue id of the model that answered (failover
+        winner included; the `model` field keeps the provider's own string).
+        When the request was `model: "auto"`, `routing` also tells how the
+        model was chosen. Streaming: both ride on the first forwarded chunk,
+        like `failover`, not on the final frame. `auto` in an agent's model
+        allowlist admits the routed model; the organisation's allowlist and
+        the caller's RBAC still apply.
 
         **Forced tool choice downgrade.** A model known to refuse forced tool
         use (catalog flag `provider_config.supports_forced_tool_choice: false`,
@@ -91,6 +110,12 @@ paths:
         to that same model, drops them for any other, and never sends the
         `reasoning_model` tag to a provider.
 
+        OpenAI-compatible providers that return `content` as a list of typed
+        parts (e.g. Mistral models that reason: `thinking` then `text` parts)
+        are answered with a plain string: the `text` parts joined in order,
+        reasoning and unknown parts dropped. They carry no signature and are
+        never replayed.
+
         When `stream: false` (default), the response is a single JSON
         `ChatCompletionResponse`. The non-streaming response is enriched with
         `usage.cost`, `usage.duration_ms`, and `usage.carbon` (Prisme.ai
@@ -101,9 +126,15 @@ paths:
         - `analytics_context` - caller-supplied context (`orgSlug`, `agent_id`,
           `user_id`, `context_id`, `agent_allowed_models`, `call_type`,
           `message_turn`) used to enrich `analytics.llm.completion` events.
+          From a trusted Prisme.ai workspace, `agent_id` also fills the
+          `{agent.id}` upstream header placeholder.
         - `fallback_models` - ordered models tried when the requested model
           fails, merged with the governance failover mapping; each one is
           checked against the caller's access like the primary.
+        - `routed_model` - with `model: "auto"`, the model an earlier call of
+          the same agent turn was routed to. Kept as the routing decision when
+          it is still a candidate of the strategy (or the organisation
+          default), so a turn made of several calls is routed once.
 
         **Rate limiting.** 100 requests per 60 seconds per consumer
         (`auth.user_id` or `session.id`).
@@ -170,10 +201,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/embeddings:
     post:
-      tags: [Embeddings]
+      tags:
+        - Embeddings
       operationId: createEmbedding
       summary: Create text embeddings
       description: |
@@ -231,10 +262,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/rerank:
     post:
-      tags: [Rerank]
+      tags:
+        - Rerank
       operationId: createRerank
       summary: Rerank documents by relevance
       description: |
@@ -319,10 +350,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/images/generations:
     post:
-      tags: [Images]
+      tags:
+        - Images
       operationId: createImage
       summary: Generate images
       description: |
@@ -348,6 +379,14 @@ paths:
         with `403 MODEL_NOT_ALLOWED`. A required upstream identity header that
         would reach the provider empty is refused with
         `403 HEADER_POLICY_VIOLATION`.
+
+        **Quota.** The call goes through the same quota cascade as chat
+        completions before reaching the provider: one call counts `n` requests
+        against the model, organization, agent and per-user RPM limits, and is
+        refused once the organization monthly token or cost budget is spent
+        (`429`, no downgrade). `n` is capped per model (`400 TOO_MANY_IMAGES`).
+        Its cost (model `per_image` / `per_image_by_size` pricing) counts toward
+        the monthly cost budget.
       requestBody:
         required: true
         content:
@@ -361,6 +400,15 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ImagesResponse'
+        '400':
+          description: |
+            Invalid request: body shape rejected, or `n` not an integer from 1
+            to the model maximum (`TOO_MANY_IMAGES`; `limits.max_images_per_request`
+            of the model, else the gateway setting, 10 by default).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           description: Missing or invalid authentication.
           content:
@@ -376,6 +424,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          description: |
+            Governance quota exceeded (`RPM_EXCEEDED`, `MONTHLY_TOKENS_EXCEEDED`
+            or `MONTHLY_COST_EXCEEDED` in `error`). `details` carries `code`,
+            `metric`, `scope` (model, org, agent, agent_user or user), `limit`,
+            `remaining`, `requested` and `retryAfter` (seconds, absent for
+            monthly budgets). Media calls are never downgraded to another model.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         default:
           description: |
             Provider error, forwarded with the provider's HTTP status.
@@ -383,10 +442,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/images/edits:
     post:
-      tags: [Images]
+      tags:
+        - Images
       operationId: editImage
       summary: Edit an image
       description: |
@@ -399,6 +458,14 @@ paths:
         downloads it and sends it to the provider (multipart `images/edits`
         for OpenAI / Azure `gpt-image` models, reference image for Vertex
         Imagen). As for generation, results are always returned as URLs.
+
+        **Quota.** The call goes through the same quota cascade as chat
+        completions before reaching the provider: one call counts `n` requests
+        against the model, organization, agent and per-user RPM limits, and is
+        refused once the organization monthly token or cost budget is spent
+        (`429`, no downgrade). `n` is capped per model (`400 TOO_MANY_IMAGES`).
+        Its cost (model `per_image` / `per_image_by_size` pricing) counts toward
+        the monthly cost budget.
       requestBody:
         required: true
         content:
@@ -412,6 +479,15 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ImagesResponse'
+        '400':
+          description: |
+            Invalid request: body shape rejected, or `n` not an integer from 1
+            to the model maximum (`TOO_MANY_IMAGES`; `limits.max_images_per_request`
+            of the model, else the gateway setting, 10 by default).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           description: Missing or invalid authentication.
           content:
@@ -427,6 +503,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          description: |
+            Governance quota exceeded (`RPM_EXCEEDED`, `MONTHLY_TOKENS_EXCEEDED`
+            or `MONTHLY_COST_EXCEEDED` in `error`). `details` carries `code`,
+            `metric`, `scope` (model, org, agent, agent_user or user), `limit`,
+            `remaining`, `requested` and `retryAfter` (seconds, absent for
+            monthly budgets). Media calls are never downgraded to another model.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         default:
           description: |
             Provider error, forwarded with the provider's HTTP status.
@@ -434,10 +521,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/audio/transcriptions:
     post:
-      tags: [Audio]
+      tags:
+        - Audio
       operationId: createTranscription
       summary: Transcribe audio into text
       description: |
@@ -453,13 +540,20 @@ paths:
 
         Requires the `llm-gateway:models:audio-transcriptions` permission.
         Governance overlays may reject the model (403 `MODEL_NOT_ALLOWED`).
+
+        **Quota.** Each call counts one request against the model,
+        organization, agent and per-user RPM limits and is refused once the
+        organization monthly budget is spent (`429`, no downgrade). Its cost
+        (model `per_audio_minute` pricing, else the token prices on the
+        provider usage) counts toward the monthly cost budget.
       requestBody:
         required: true
         content:
           multipart/form-data:
             schema:
               type: object
-              required: [file]
+              required:
+                - file
               properties:
                 file:
                   type: string
@@ -478,7 +572,10 @@ paths:
                   type: number
                 response_format:
                   type: string
-                  enum: [json, text, verbose_json]
+                  enum:
+                    - json
+                    - text
+                    - verbose_json
                   default: json
       responses:
         '200':
@@ -487,7 +584,8 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [text]
+                required:
+                  - text
                 properties:
                   text:
                     type: string
@@ -525,16 +623,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          description: |
+            Governance quota exceeded (`RPM_EXCEEDED`, `MONTHLY_TOKENS_EXCEEDED`
+            or `MONTHLY_COST_EXCEEDED` in `error`). `details` carries `code`,
+            `metric`, `scope` (model, org, agent, agent_user or user), `limit`,
+            `remaining`, `requested` and `retryAfter` (seconds, absent for
+            monthly budgets). Media calls are never downgraded to another model.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '502':
           description: The transcription provider returned an error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/voice/preview:
     post:
-      tags: [Audio]
+      tags:
+        - Audio
       operationId: previewVoice
       summary: Listen to a voice of the catalog
       description: |
@@ -566,7 +675,8 @@ paths:
           application/json:
             schema:
               type: object
-              required: [voice]
+              required:
+                - voice
               properties:
                 voice:
                   type: string
@@ -616,7 +726,8 @@ paths:
           maxLength: 16
           example: fr
     get:
-      tags: [Audio]
+      tags:
+        - Audio
       operationId: getVoicePreference
       summary: Read the voice the signed-in member chose, and the voices offered
       description: |
@@ -660,7 +771,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
     put:
-      tags: [Audio]
+      tags:
+        - Audio
       operationId: setVoicePreference
       summary: Record the voice or the speech rate the signed-in member chose
       description: |
@@ -709,7 +821,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
     delete:
-      tags: [Audio]
+      tags:
+        - Audio
       operationId: resetVoicePreference
       summary: Go back to the default voice and speech rate
       responses:
@@ -805,7 +918,8 @@ paths:
           description: '`PROVIDER_LIST_FAILED`: the provider did not list its voices (details in an `error` event, `VoiceProviderListFailed`).'
   /v1/defaults:
     get:
-      tags: [Defaults]
+      tags:
+        - Defaults
       operationId: getDefaults
       summary: Get resolved default models
       description: |
@@ -832,10 +946,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/models:
     get:
-      tags: [Models]
+      tags:
+        - Models
       operationId: listModels
       summary: List models from the catalogue
       description: |
@@ -856,55 +970,77 @@ paths:
       parameters:
         - in: query
           name: limit
-          schema: { type: string }
+          schema:
+            type: string
           description: Page size (capped server-side at 100, default 100).
         - in: query
           name: page
-          schema: { type: string }
+          schema:
+            type: string
           description: Zero-based page index.
         - in: query
           name: type
           schema:
             type: string
-            enum: [completion, embeddings, image_generation, transcription, speech]
+            enum:
+              - completion
+              - embeddings
+              - image_generation
+              - transcription
+              - speech
           description: Filter by model type.
         - in: query
           name: enabled
           schema:
             type: string
-            enum: ["true", "false"]
+            enum:
+              - 'true'
+              - 'false'
           description: Filter by enabled flag.
         - in: query
           name: model_ids
-          schema: { type: string }
+          schema:
+            type: string
           description: Comma-separated list of model IDs.
         - in: query
           name: tags
-          schema: { type: string }
+          schema:
+            type: string
           description: Comma-separated list of tags (matches any).
         - in: query
           name: visible_only
           schema:
             type: string
-            enum: ["true", "false"]
-          description: When `"true"`, exclude models with `display.hidden = true`.
+            enum:
+              - 'true'
+              - 'false'
+          description: |
+            When `"true"`, exclude models with `display.hidden = true` (a stored
+            row with the id `auto` is left out too).
         - in: query
           name: brand
-          schema: { type: string }
+          schema:
+            type: string
           description: Exact match on `display.brand`.
         - in: query
           name: search
-          schema: { type: string }
+          schema:
+            type: string
           description: Case-insensitive search across `model_id`, `display.name`, `display.brand`.
         - in: query
           name: capability
           schema:
             type: string
-            enum: [vision, audio, text, image]
+            enum:
+              - vision
+              - audio
+              - text
+              - image
           description: Filter to models declaring the given capability.
         - in: query
           name: orgSlug
-          schema: { type: string }
+          schema:
+            type: string
           description: |
             Admin-only override for the per-org availability filter. Use `all`
             to bypass the filter, or a slug to impersonate that org's view.
@@ -913,7 +1049,9 @@ paths:
           name: with_provider
           schema:
             type: string
-            enum: ["true", "false"]
+            enum:
+              - 'true'
+              - 'false'
           description: |
             When `"true"`, each item carries `provider` (see
             `ServingProvider`). Any other value leaves it out.
@@ -921,12 +1059,15 @@ paths:
           name: with_auto
           schema:
             type: string
-            enum: ["true", "false"]
+            enum:
+              - 'true'
+              - 'false'
           description: |
-            When `"true"` and the caller's organization offers Auto to its users
-            (`routing_config.expose_to_users`), the first page also lists `auto`,
-            with the models it may route to in `routing.candidates`
-            (`model_id`, `name`, `cost_tier`). Ignored with `orgSlug`.
+            When `"true"`, page 0 without `orgSlug` gets the virtual `auto`
+            entry (counted in `total`) if the organisation has an active
+            routing strategy with `routing_config.expose_to_users` on. The
+            other filters do not apply to it: the model picker that offers
+            automatic routing asks for it.
       responses:
         '200':
           description: Paginated list of models.
@@ -947,12 +1088,14 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
     post:
-      tags: [Models]
+      tags:
+        - Models
       operationId: createModel
       summary: Create a model in the catalogue
       description: |
         Inserts a new model entry. `model_id` and `type` are required. Returns
-        409 if a model with the same `model_id` already exists.
+        409 if a model with the same `model_id` already exists. `auto`
+        (case-insensitive) is reserved for automatic routing and refused.
       requestBody:
         required: true
         content:
@@ -969,7 +1112,7 @@ paths:
         '400':
           description: |
             Validation error. Codes: `MISSING_MODEL_ID`, `MISSING_TYPE`,
-            `RESERVED_MODEL_ID` (`auto`, in any case, is reserved for routing).
+            `RESERVED_MODEL_ID` (`model_id` is `auto`).
           content:
             application/json:
               schema:
@@ -993,7 +1136,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
     put:
-      tags: [Models]
+      tags:
+        - Models
       operationId: replaceModels
       summary: Bulk-replace the entire model catalogue
       description: |
@@ -1020,7 +1164,8 @@ paths:
           application/json:
             schema:
               type: object
-              required: [models]
+              required:
+                - models
               properties:
                 models:
                   type: array
@@ -1040,7 +1185,11 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [upserted, pruned, inserted, deleted]
+                required:
+                  - upserted
+                  - pruned
+                  - inserted
+                  - deleted
                 properties:
                   upserted:
                     type: integer
@@ -1058,7 +1207,8 @@ paths:
           description: |
             Validation error. Codes: `INVALID_BODY` (missing or non-array
             `models`), `INVALID_ITEMS` (one or more items missing `model_id` or
-            `type` - `details` lists the offending entries),
+            `type`, or `model_id` set to the reserved `auto` - `details` lists the
+            offending entries),
             `PAYLOAD_TOO_LARGE` (more than 500 items). An empty `models` list
             without `confirm_clear_all: true` is refused with
             `error: CONFIRMATION_REQUIRED`.
@@ -1092,10 +1242,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/models/catalog:
     get:
-      tags: [Models]
+      tags:
+        - Models
       operationId: getModelCatalog
       summary: Read the Prisme.ai reference model catalogue
       description: |
@@ -1150,26 +1300,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/models/catalog/sync:
     post:
-      tags: [Models]
+      tags:
+        - Models
       operationId: syncModelCatalog
       summary: Align the environment's models with the catalogue
       description: |
         Back-fills `catalog_id` by name once, then applies the catalogue to the
         linked models: recommended metrics, `end_of_life`, the forced
-        tool_choice refusal and the mid-conversation system refusal
-        (filled only when the model has no value, else reported as `divergent`),
-        `exclude_params` / `rename_params` (filled only when
-        empty, else reported as `divergent`), `limits.max_response_tokens`,
+        tool_choice refusal, the mid-conversation system refusal and the
+        tool_choice none leak (filled only when the model has no value, else
+        reported as `divergent`),
+        `exclude_params` / `rename_params` / `max_request_tokens` (filled only
+        when empty, else reported as `divergent`), `limits.max_response_tokens`,
         the `capabilities` flags (`text`, `vision`, `image`, `audio`,
         `file.enabled`; a `file.max_size` above 0 is kept; before/after list
         the changed flags only), `limits.context` (filled only when empty, else
         reported as `divergent`). On
         every model (field `region`), clears a stored carbon region that changes
-        nothing to the footprint — equal to what the provider entry gives (or the
-        default when it gives none), or unknown — so it follows the provider
+        nothing to the footprint (equal to what the provider entry gives, or the
+        default when it gives none, or unknown), so it follows the provider
         again; a region that differs is an override and is kept.
         `limits.response_tokens` is never synced.
         Dry-run by default. Requires write access to models.
@@ -1253,10 +1404,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/models/unregistered:
     get:
-      tags: [Models]
+      tags:
+        - Models
       operationId: listUnregisteredModels
       summary: List provider ids declared but not registered
       description: |
@@ -1294,10 +1445,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/models/regions:
     get:
-      tags: [Models]
+      tags:
+        - Models
       operationId: getModelRegions
       summary: List carbon-footprint regions
       description: |
@@ -1327,7 +1478,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/models/{modelId}:
     parameters:
       - in: path
@@ -1342,12 +1492,21 @@ paths:
           declares this parameter as a catch-all so consumers SHOULD send the
           slashes unencoded in the path.
     get:
-      tags: [Models]
+      tags:
+        - Models
       operationId: getModel
       summary: Get a model by ID
+      description: |
+        `auto` returns the virtual routing entry (`routing: {strategy,
+        candidates: [{model_id, name, cost_tier}]}`; capabilities and limits
+        are the lowest common ones of its candidates) whenever the
+        organisation has a `routing_config`, whether or not
+        `routing_config.expose_to_users` is on. With routing `disabled`, its
+        only candidate is the organisation default, which then answers `auto`.
+        404 without a `routing_config`.
       responses:
         '200':
-          description: Model document, plus `excluded_params` and `provider`.
+          description: Model document, plus the computed `excluded_params`, `provider` and `reasoning_effort`.
           content:
             application/json:
               schema:
@@ -1360,6 +1519,25 @@ paths:
                         items:
                           type: string
                         description: Request parameters dropped before the call — the serving provider entry's `options.excludeParameters` plus the model's `provider_config.exclude_params`.
+                      reasoning_effort:
+                        type: object
+                        description: Reasoning effort a caller can use with this model (computed from the stored `reasoning`).
+                        properties:
+                          levels:
+                            type: array
+                            items:
+                              $ref: '#/components/schemas/ReasoningEffort'
+                            description: Levels offered to callers (retrieved levels ∩ governance `available`), in scale order, capped at the maximum of the caller's organization (`settings.llm.max_reasoning_effort`; higher levels are withheld, the lowest offered one stays when all are above). Empty means the model takes no reasoning effort.
+                          default:
+                            allOf:
+                              - $ref: '#/components/schemas/ReasoningEffort'
+                            nullable: true
+                            description: Level a call without `reasoning_effort` runs at — the governance default, else the Additional Body's own level when the model offers it, brought under the caller's organization maximum when there is one (read on each GET, never written to the model) — or `null`.
+                          default_source:
+                            type: string
+                            nullable: true
+                            enum: [governance, additional_body, null]
+                            description: Where `default` comes from.
                       provider:
                         $ref: '#/components/schemas/ServingProvider'
         '401':
@@ -1381,17 +1559,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
     patch:
-      tags: [Models]
+      tags:
+        - Models
       operationId: updateModel
       summary: Update a model
       description: |
         Partial update - only fields present in the request body are applied.
         Updatable fields: `type`, `display`, `capabilities`, `limits`,
         `failover`, `region`, `dimensions`, `supported_dimensions`, `metrics`,
-        `provider_config`, `tags`, `enabled`, `pricing`, `org_slugs`, `end_of_life`.
+        `provider_config`, `tags`, `enabled`, `pricing`, `org_slugs`, `end_of_life`,
+        `reasoning`.
         An object field (`limits`, `display`, `capabilities`, `provider_config`,
         …) REPLACES the stored object: send it whole (read it first with GET),
         or keys you leave out — e.g. `limits.max_response_tokens` — are removed.
+        `reasoning` is the exception: it is merged into the stored object (the
+        probe fields `levels`, `source`, `retrieved_at` are kept) and
+        `reasoning: null` resets the governance (`available` and `default` to
+        `null`). Every `available` level must be among the retrieved `levels`
+        and `default` among the offered ones, else `400` with
+        `code: INVALID_REASONING_EFFORT` and `allowed` (the retrieved levels).
         Emits a `model.updated` audit event and invalidates the per-key cache.
       requestBody:
         required: true
@@ -1406,6 +1592,22 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Model'
+        '400':
+          description: |
+            Invalid body. For `reasoning`: `code: INVALID_REASONING_EFFORT`,
+            with `allowed` listing the retrieved levels.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      allowed:
+                        type: array
+                        items:
+                          type: string
+                        description: Retrieved reasoning levels of the model (`INVALID_REASONING_EFFORT`).
         '401':
           description: Missing or invalid authentication.
           content:
@@ -1425,7 +1627,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
     delete:
-      tags: [Models]
+      tags:
+        - Models
       operationId: deleteModel
       summary: Delete a model
       description: |
@@ -1438,7 +1641,9 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [deleted, model_id]
+                required:
+                  - deleted
+                  - model_id
                 properties:
                   deleted:
                     type: boolean
@@ -1464,10 +1669,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/providers/{type}/{index}/models:
     get:
-      tags: [Models]
+      tags:
+        - Models
       operationId: listProviderModels
       summary: List the models available at one provider entry
       description: |
@@ -1484,7 +1689,13 @@ paths:
           required: true
           schema:
             type: string
-            enum: [openai, azure_openai, openailike, anthropic, vertex, bedrock]
+            enum:
+              - openai
+              - azure_openai
+              - openailike
+              - anthropic
+              - vertex
+              - bedrock
           description: Provider type, a key of the gateway `providers` configuration.
         - name: index
           in: path
@@ -1524,10 +1735,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/test:
     post:
-      tags: [Test]
+      tags:
+        - Test
       operationId: runModelTest
       summary: Smoke-test a model through the gateway
       description: |
@@ -1573,22 +1784,45 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/test/capabilities:
     post:
-      tags: [Test]
+      tags:
+        - Test
       operationId: probeModelCapabilities
       summary: Probe which optional request features a model accepts
       description: |
         Real calls through the saved model entry to probe optional features
-        (`supports_forced_tool_choice`, `supports_mid_conversation_system`),
-        in parallel; `options` absent = every probe. `supported` says whether
+        (`supports_forced_tool_choice`, `supports_mid_conversation_system`,
+        `honors_tool_choice_none`), in parallel; `options` absent = these three
+        probes. The `reasoning_levels` option is not part of that default set:
+        ask for it explicitly. `supported` says whether
         the model takes the feature, the value to save under the
         `provider_config` key of the same name. `supported: null` means the
         probe could not tell (rate limit, timeout…, or the request is refused
-        even without the feature: `reason: request_rejected`) or does not
+        even without the feature: `reason: request_rejected` /
+        `tools_rejected`; `honored`: no leak seen on one call) or does not
         apply to the model's transport (`reason: not_applicable`, e.g.
-        mid-conversation system messages on Bedrock Converse or Gemini).
+        mid-conversation system messages on Bedrock Converse or Gemini,
+        tool_choice none on any non OpenAI-compatible transport).
+
+        **`reasoning_levels`.** Discovers the reasoning effort levels the model
+        accepts: from the provider's models API when it publishes them
+        (Anthropic `capabilities.effort`, with `none` measured by one call;
+        DeepSeek `effort.supported_levels`, no call), else by up to 10 provider
+        calls. Only a `400` or `422` counts as a refused level: any other
+        failure (401, 403, 404, 429, 5xx, timeout) makes the result
+        inconclusive. `none` on the Anthropic Messages format is tried with
+        `thinking: {type: disabled}`, then `between_tools`; the accepted one is
+        returned as `none_mode`. Its result carries `levels` (scale order),
+        `source` (`provider_api` or `probe`), `none_mode` and `retrieved_at`;
+        `supported: true|false|null` with `reason` one of `accepted`,
+        `none_accepted`, `ignored`, `inconclusive`, `baseline_failed`. A
+        conclusive result (`supported` true or false, except `ignored`, which
+        proves nothing either way) is recorded on the model
+        (`reasoning.levels`, `source`, `retrieved_at`, `none_mode`) and flagged
+        `saved: true`; the governance `available` keeps only retrieved levels
+        and a default no longer offered is cleared.
+
         Requires write access to models; each probe costs real tokens.
       requestBody:
         required: true
@@ -1596,7 +1830,8 @@ paths:
           application/json:
             schema:
               type: object
-              required: [modelId]
+              required:
+                - modelId
               properties:
                 modelId:
                   type: string
@@ -1631,6 +1866,23 @@ paths:
                           type: string
                         message:
                           type: string
+                        levels:
+                          type: array
+                          items:
+                            $ref: '#/components/schemas/ReasoningEffort'
+                          description: '`reasoning_levels` only: levels the model accepts, in scale order.'
+                        source:
+                          type: string
+                          enum: [provider_api, probe]
+                          description: '`reasoning_levels` only: where the levels come from.'
+                        retrieved_at:
+                          type: string
+                          format: date-time
+                          description: '`reasoning_levels` only.'
+                        response: {}
+                        saved:
+                          type: boolean
+                          description: '`reasoning_levels` only: `true` when the conclusive result was recorded on the model.'
         '400':
           description: Invalid body.
           content:
@@ -1649,10 +1901,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/quotas/me:
     get:
-      tags: [Quotas]
+      tags:
+        - Quotas
       operationId: getMyQuotas
       summary: Get the caller's effective quotas
       description: |
@@ -1692,10 +1944,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
   /v1/quotas/usage:
     get:
-      tags: [Quotas]
+      tags:
+        - Quotas
       operationId: getOrgQuotasUsage
       summary: Get the organization's quota usage
       description: |
@@ -1708,8 +1960,13 @@ paths:
         (members, agents, interactions, storage) are returned as configured in
         the plan, without usage.
 
-        Requires the `models:read` permission. **Rate limiting.** 60 requests
-        per 60 seconds per consumer.
+        Reserved to organization administrators: requires the `models:write`
+        permission (organization owners and admins; organization API keys need
+        `llm-gateway:models:write`). The response carries per-user quota
+        overrides keyed by user id, the contract limits and the month-to-date
+        spend; members read their own quota with `GET /v1/quotas/me`.
+        **Rate limiting.** 60 requests per 60 seconds per consumer (user, or
+        API key).
       responses:
         '200':
           description: Organization quota status.
@@ -1730,7 +1987,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Missing `models:read` permission.
+          description: Missing `models:write` permission (organization administrators only).
           content:
             application/json:
               schema:
@@ -1741,7 +1998,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
 components:
   securitySchemes:
     BearerAuth:
@@ -1766,11 +2022,15 @@ components:
         defined by the scopes / permission rules attached to it (it can
         be restricted to a single project, or kept broader).
         Send as `x-prismeai-api-key: iak_...`.
-
   schemas:
     VoicePreference:
       type: object
-      required: [voice, rate, active, default, voices]
+      required:
+        - voice
+        - rate
+        - active
+        - default
+        - voices
       properties:
         voice:
           type: string
@@ -1796,7 +2056,11 @@ components:
               type: string
             source:
               type: string
-              enum: [agent, org_language, org_fallback, platform]
+              enum:
+                - agent
+                - org_language
+                - org_fallback
+                - platform
         voices:
           type: array
           description: The voices the organization offers in `language`, as agent-factory `GET /v1/voice/availability?voices=true` lists them.
@@ -1835,15 +2099,18 @@ components:
             model_id: openai-tts
             id: alloy
             name: Alloy
-            languages: [fr-FR]
+            languages:
+              - fr-FR
           - ref: openai-tts/nova
             model_id: openai-tts
             id: nova
             name: Nova
-            languages: [fr-FR]
+            languages:
+              - fr-FR
     Error:
       type: object
-      required: [error]
+      required:
+        - error
       description: |
         Standard error envelope. `error` carries either a stable PascalCase
         identifier or a free-text label (legacy endpoints) - `code` is the
@@ -1861,7 +2128,7 @@ components:
             Machine-readable error code. Observed values include
             `RATE_LIMITED`, `MODEL_NOT_ALLOWED`, `HEADER_POLICY_VIOLATION`,
             `MODEL_NOT_FOUND`,
-            `MODEL_EXISTS`, `MISSING_MODEL_ID`, `MISSING_TYPE`, `RESERVED_MODEL_ID`, `INVALID_BODY`,
+            `MODEL_EXISTS`, `MISSING_MODEL_ID`, `MISSING_TYPE`, `INVALID_BODY`,
             `BULK_REPLACE_FAILED`,
             `INVALID_ITEMS`, `INVALID_DIMENSIONS`, `PAYLOAD_TOO_LARGE`,
             `METHOD_NOT_ALLOWED`, `PROVIDER_ERROR`, `PROVIDER_NO_RESPONSE`.
@@ -1883,15 +2150,19 @@ components:
         provider_error_type:
           type: string
           description: Upstream provider's own error class name.
-
     ChatMessage:
       type: object
-      required: [role]
+      required:
+        - role
       description: A single message in a chat completion request or response.
       properties:
         role:
           type: string
-          enum: [system, user, assistant, tool]
+          enum:
+            - system
+            - user
+            - assistant
+            - tool
           description: Author role.
         content:
           description: |
@@ -1927,7 +2198,9 @@ components:
             properties:
               type:
                 type: string
-                enum: [thinking, redacted_thinking]
+                enum:
+                  - thinking
+                  - redacted_thinking
               thinking:
                 type: string
               signature:
@@ -1940,21 +2213,25 @@ components:
             Gateway model id that produced `reasoning_details`. On replay the
             blocks are forwarded only when this matches the model being
             called; the tag itself is never sent to a provider.
-
     ToolCall:
       type: object
-      required: [id, type, function]
+      required:
+        - id
+        - type
+        - function
       properties:
         id:
           type: string
           description: Provider-issued tool call identifier.
         type:
           type: string
-          enum: [function]
+          enum:
+            - function
           description: Tool kind. Currently always `function`.
         function:
           type: object
-          required: [name]
+          required:
+            - name
           properties:
             name:
               type: string
@@ -1964,10 +2241,10 @@ components:
               description: |
                 JSON-encoded arguments. Sent as a string (matches OpenAI's
                 wire format).
-
     ChatCompletionRequest:
       type: object
-      required: [messages]
+      required:
+        - messages
       description: |
         OpenAI-compatible chat completion request. Only the fields actually
         accepted by the gateway are documented here.
@@ -1990,7 +2267,7 @@ components:
         max_tokens:
           description: Max tokens to generate.
         max_completion_tokens:
-          description: "Max tokens to generate, OpenAI's newer name for `max_tokens`. Either one is accepted; the gateway forwards a single `max_tokens` (the lower value when both are sent), capped to the model's `limits.max_response_tokens`. It is sent back as `max_completion_tokens` where the model requires it, through the model's `rename_params` or the provider's `parameterAliases`. A provider entry that excludes `max_tokens` without such a rename sends no output limit."
+          description: Max tokens to generate, OpenAI's newer name for `max_tokens`. Either one is accepted; the gateway forwards a single `max_tokens` (the lower value when both are sent), capped to the model's `limits.max_response_tokens`. It is sent back as `max_completion_tokens` where the model requires it, through the model's `rename_params` or the provider's `parameterAliases`. A provider entry that excludes `max_tokens` without such a rename sends no output limit.
         top_p:
           description: Nucleus sampling parameter.
         frequency_penalty:
@@ -2037,6 +2314,35 @@ components:
           additionalProperties: true
         seed:
           description: Provider seed for reproducible sampling (where supported).
+        reasoning_effort:
+          allOf:
+            - $ref: '#/components/schemas/ReasoningEffort'
+          nullable: true
+          description: |
+            **Prisme.ai extension.** Reasoning effort of this call, on the
+            common scale `none | minimal | low | medium | high | xhigh | max`.
+            Sent to the provider only when the model has retrieved levels (see
+            `reasoning` on the model). A level the model does not offer is
+            brought to the closest offered level (the lower one on a tie;
+            never `none` unless it is the only level, `none` itself goes to the
+            lowest offered level) and a warning event
+            `llm.reasoning_effort.adjusted` is emitted, not an error. A model
+            without retrieved levels gets nothing, without a warning. The
+            organization's maximum (`settings.llm.max_reasoning_effort`)
+            withholds the levels above it the same way (the lowest offered
+            level stays when all are above). Absent:
+            the model's governance default, else — under an organization
+            maximum — the level the model's Additional Body sets, brought under
+            it, else nothing is sent. The gateway
+            translates it per API path: Chat Completions `reasoning_effort`,
+            Responses `reasoning.effort`, Anthropic Messages
+            `output_config.effort` (`thinking: {type: disabled}` for `none`, or
+            `between_tools` when the probe measured it),
+            Bedrock Converse `additionalModelRequestFields`, Vertex Gemini
+            `generationConfig.thinkingConfig.thinkingLevel`. It replaces the
+            level keys of the model's Additional Body (a thinking switch goes
+            only for `none` or when it turns thinking off). An invalid value is
+            refused with `400`.
         fallback_models:
           type: array
           maxItems: 5
@@ -2047,6 +2353,19 @@ components:
             requested model fails (merged with the governance failover
             mapping). Each one is checked against the caller's access like
             the primary.
+        routed_model:
+          type: string
+          nullable: true
+          maxLength: 256
+          description: |
+            **Prisme.ai extension.** With `model: "auto"`, the model an earlier
+            call of the same agent turn was routed to. Kept instead of routing
+            again when it is a candidate of the strategy or the default `auto`
+            falls back to (the organisation's, else the platform's); ignored
+            otherwise. Taken from any caller, like
+            `analytics_context.agent_allowed_models`: an agent allowlist
+            limited to `auto` keeps the chat from picking a candidate by hand,
+            not a direct API call. A kept pin shows as `routing.pinned`.
         task_id:
           type: string
           maxLength: 128
@@ -2095,20 +2414,27 @@ components:
             **Prisme.ai extension** (standard OpenAI field). Cache routing key
             sent to OpenAI, Azure GPT and Mistral. Defaults to
             `analytics_context.context_id`. Ignored when `prompt_cache` is false.
-
     ChatCompletionResponse:
       type: object
       description: |
         Non-streaming chat completion response. Mirrors OpenAI's shape with
         Prisme.ai extensions on `usage` (`cost`, `duration_ms`, `carbon`).
-      required: [id, object, created, model, choices]
+        `choices[].message.content` is always a string (or null with tool
+        calls), even when the provider answered with a list of content parts.
+      required:
+        - id
+        - object
+        - created
+        - model
+        - choices
       properties:
         id:
           type: string
           description: Generated id (`chatcmpl-<correlationId>`).
         object:
           type: string
-          enum: [chat.completion]
+          enum:
+            - chat.completion
         created:
           type: integer
           description: Unix timestamp (seconds).
@@ -2119,7 +2445,9 @@ components:
           type: array
           items:
             type: object
-            required: [index, message]
+            required:
+              - index
+              - message
             properties:
               index:
                 type: integer
@@ -2129,12 +2457,13 @@ components:
                 type: string
                 description: |
                   `stop`, `length`, `tool_calls`, `content_filter`, or another
-                  provider-specific value. Anthropic and Bedrock stop reasons
-                  are normalised: unfinished answers (`max_tokens`,
-                  `model_context_window_exceeded`, `pause_turn`) become
-                  `length`, refusals (`refusal`, `guardrail_intervened`,
-                  `content_filtered`) become `content_filter`, any other
-                  present value becomes `stop`.
+                  provider-specific value. Anthropic, Bedrock and Gemini stop
+                  reasons are normalised: unfinished answers (`max_tokens`,
+                  `model_context_window_exceeded`, `pause_turn`, `MAX_TOKENS`)
+                  become `length`, refusals (`refusal`, `guardrail_intervened`,
+                  `content_filtered`, Gemini's `SAFETY`, `RECITATION`,
+                  `PROHIBITED_CONTENT`, … or a blocked prompt) become
+                  `content_filter`, any other present value becomes `stop`.
         usage:
           type: object
           description: Token, cost, and carbon accounting.
@@ -2189,23 +2518,32 @@ components:
                 `carbon_region`), `bedrock-profile:<prefix>`, `bedrock:<aws
                 region>`, `vertex:<location>` or `default` (world).
               additionalProperties: true
-        served_model:
-          type: string
-          description: |
-            **Prisme.ai extension.** Catalogue id of the model that answered,
-            after routing and failover.
-        routing:
-          type: object
-          description: |
-            **Prisme.ai extension.** Present when the request asked for `auto`:
-            `strategy` (the strategy that chose), `category` (the class an LLM
-            classifier picked), `fallback` (`true` when routing found no model
-            and the default completion model answered).
-          additionalProperties: true
         failover:
           $ref: '#/components/schemas/FailoverInfo'
         tool_choice_downgrade:
           $ref: '#/components/schemas/ToolChoiceDowngrade'
+        served_model:
+          type: string
+          description: Catalogue id of the model that answered, failover winner included.
+        routing:
+          $ref: '#/components/schemas/RoutingInfo'
+
+    RoutingInfo:
+      type: object
+      description: Present when the request was `model` set to `auto` and the organisation has a routing strategy.
+      properties:
+        strategy:
+          type: string
+          description: The strategy that chose. Under `hybrid`, `rules` or `llm_classifier` when routed, `hybrid` when pinned or fallen back.
+        category:
+          type: string
+          description: Category picked by the `llm_classifier` strategy.
+        pinned:
+          type: boolean
+          description: The model is the request's `routed_model`, kept instead of routing again.
+        fallback:
+          type: boolean
+          description: Routing found no model; the organisation default answered.
 
     ChatCompletionChunk:
       type: object
@@ -2227,7 +2565,8 @@ components:
           type: array
           items:
             type: object
-            required: [index]
+            required:
+              - index
             properties:
               index:
                 type: integer
@@ -2239,6 +2578,11 @@ components:
                     type: string
                   content:
                     type: string
+                    description: |
+                      A string when present: null on tool-call deltas, absent from
+                      the final chunk. A list of content parts sent by the provider
+                      is reduced to its text, so a reasoning-only delta arrives as
+                      an empty string.
                   tool_calls:
                     type: array
                     items:
@@ -2250,6 +2594,13 @@ components:
           allOf:
             - $ref: '#/components/schemas/FailoverInfo'
           description: Present on the first forwarded chunk when the gateway switched model.
+        served_model:
+          type: string
+          description: Present on the first forwarded chunk - the catalogue id of the model answering.
+        routing:
+          allOf:
+            - $ref: '#/components/schemas/RoutingInfo'
+          description: Present on the first forwarded chunk when the request was `auto`.
         tool_choice_downgrade:
           allOf:
             - $ref: '#/components/schemas/ToolChoiceDowngrade'
@@ -2257,9 +2608,13 @@ components:
         error:
           type: object
           description: |
-            Present on the synthetic chunk emitted when the provider fails
-            mid-stream. `choices[0].delta.content` then carries the same
-            message for consumers that only read deltas.
+            Present on the synthetic chunk that ends a failed stream: provider
+            error before or during the stream (provider's `code`, else
+            `StreamReadError` for a dropped connection or `ProviderStreamError`),
+            or stream stopped before the provider's final frame
+            (`code: IncompleteStream`, `details: {streamed_chars, tool_calls, elapsed_ms}`).
+            `choices[0].delta.content` then carries `Error: <message>` for
+            consumers that only read deltas, and `finish_reason` stays null.
           properties:
             message:
               type: string
@@ -2280,7 +2635,6 @@ components:
             `completion_tokens_details.reasoning_tokens`,
             `cache_read_input_tokens`, `cache_write_input_tokens`).
           additionalProperties: true
-
     FailoverInfo:
       type: object
       description: |
@@ -2293,7 +2647,6 @@ components:
         to_model:
           type: string
           description: Model that actually answered.
-
     ToolChoiceDowngrade:
       type: object
       description: |
@@ -2302,7 +2655,9 @@ components:
       properties:
         reason:
           type: string
-          enum: [capability, provider_error]
+          enum:
+            - capability
+            - provider_error
           description: |
             `capability`: the model's catalog entry refuses forced tool use.
             `provider_error`: the provider refused the forced call, and the
@@ -2324,10 +2679,11 @@ components:
             for information. It applies to that call only: do not store it in
             a conversation history.
           additionalProperties: true
-
     EmbeddingRequest:
       type: object
-      required: [model, input]
+      required:
+        - model
+        - input
       properties:
         model:
           type: string
@@ -2349,14 +2705,17 @@ components:
           type: object
           description: '**Prisme.ai extension.** Caller-supplied analytics context.'
           additionalProperties: true
-
     Embedding:
       type: object
-      required: [object, index, embedding]
+      required:
+        - object
+        - index
+        - embedding
       properties:
         object:
           type: string
-          enum: [embedding]
+          enum:
+            - embedding
         index:
           type: integer
         embedding:
@@ -2364,18 +2723,21 @@ components:
           items:
             type: number
             format: float
-
     EmbeddingResponse:
       type: object
       description: |
         OpenAI-compatible embeddings response. When `input` was a single
         string, the response also exposes a flat root-level `embedding` field
         (Prisme.ai convenience extension) in addition to `data[0].embedding`.
-      required: [object, model, data]
+      required:
+        - object
+        - model
+        - data
       properties:
         object:
           type: string
-          enum: [list]
+          enum:
+            - list
         model:
           type: string
         data:
@@ -2397,10 +2759,11 @@ components:
           items:
             type: number
             format: float
-
     RerankRequest:
       type: object
-      required: [query, documents]
+      required:
+        - query
+        - documents
       properties:
         model:
           type: string
@@ -2433,10 +2796,11 @@ components:
           type: object
           description: '**Prisme.ai extension.** Caller-supplied analytics context.'
           additionalProperties: true
-
     RerankResult:
       type: object
-      required: [index, relevance_score]
+      required:
+        - index
+        - relevance_score
       properties:
         index:
           type: integer
@@ -2445,10 +2809,11 @@ components:
           type: number
           format: float
           description: Relevance of the document to the query, normalized to [0, 1].
-
     RerankResponse:
       type: object
-      required: [id, results]
+      required:
+        - id
+        - results
       properties:
         id:
           type: string
@@ -2465,7 +2830,9 @@ components:
               type: string
             backend:
               type: string
-              enum: [llm-as-reranker, mock]
+              enum:
+                - llm-as-reranker
+                - mock
             billed_units:
               type: object
               properties:
@@ -2473,7 +2840,6 @@ components:
                   type: integer
                 output_tokens:
                   type: integer
-
     ImageGenerationRequest:
       type: object
       properties:
@@ -2490,21 +2856,29 @@ components:
           example: 1024x1024
         aspect:
           type: string
-          enum: [square, portrait, landscape]
+          enum:
+            - square
+            - portrait
+            - landscape
           description: '**Prisme.ai extension.** Abstract orientation, snapped to a size the model supports.'
         tier:
           type: string
-          enum: [small, medium, large]
+          enum:
+            - small
+            - medium
+            - large
           description: '**Prisme.ai extension.** Size tier within the orientation (default `medium`).'
         style:
           type: string
           description: Provider style hint, forwarded to the provider when set.
         'n':
           type: number
-          description: Number of images to generate (default 1).
+          description: Number of images to generate (default 1, at most the model `limits.max_images_per_request`, else 10). Counts as `n` requests against the RPM quotas.
         response_format:
           type: string
-          enum: [url, b64_json]
+          enum:
+            - url
+            - b64_json
           description: |
             Format requested from the provider (default `url`). The response
             always carries URLs: base64 results are uploaded and replaced by a
@@ -2513,7 +2887,6 @@ components:
           type: object
           description: '**Prisme.ai extension.** Caller-supplied analytics context (`orgSlug`, `agent_id`, `user_id`, `context_id`, `agent_allowed_models`).'
           additionalProperties: true
-
     ImageEditRequest:
       type: object
       properties:
@@ -2532,20 +2905,25 @@ components:
           description: Explicit `WxH` pixel size (same resolution rules as generation).
         aspect:
           type: string
-          enum: [square, portrait, landscape]
+          enum:
+            - square
+            - portrait
+            - landscape
           description: '**Prisme.ai extension.** Abstract orientation.'
         tier:
           type: string
-          enum: [small, medium, large]
+          enum:
+            - small
+            - medium
+            - large
           description: '**Prisme.ai extension.** Size tier (default `medium`).'
         'n':
           type: number
-          description: Number of images to return (default 1).
+          description: Number of images to return (default 1, at most the model `limits.max_images_per_request`, else 10). Counts as `n` requests against the RPM quotas.
         analytics_context:
           type: object
           description: '**Prisme.ai extension.** Caller-supplied analytics context.'
           additionalProperties: true
-
     ImagesResponse:
       type: object
       properties:
@@ -2572,20 +2950,33 @@ components:
         size: 1024x1024
         data:
           - url: https://api.studio.prisme.ai/v2/files/file-abc.png?token=token-123
-
     QuotaGauge:
       type: object
-      required: [key, scope, window, limit, used, percent]
+      required:
+        - key
+        - scope
+        - window
+        - limit
+        - used
+        - percent
       properties:
         key:
           type: string
-          enum: [llm.rpm, llm.tpm, llm.monthly_tokens, llm.monthly_cost]
+          enum:
+            - llm.rpm
+            - llm.tpm
+            - llm.monthly_tokens
+            - llm.monthly_cost
         scope:
           type: string
-          enum: [user, org]
+          enum:
+            - user
+            - org
         window:
           type: string
-          enum: [minute, month]
+          enum:
+            - minute
+            - month
         limit:
           type: number
           description: Configured limit (requests, tokens or cost depending on `key`).
@@ -2595,10 +2986,12 @@ components:
         percent:
           type: number
           description: '`used / limit` as a rounded percentage.'
-
     MyQuotasResponse:
       type: object
-      required: [computed_at, policy, gauges]
+      required:
+        - computed_at
+        - policy
+        - gauges
       properties:
         computed_at:
           type: string
@@ -2632,10 +3025,13 @@ components:
             limit: 10000000
             used: 6400000
             percent: 64
-
     OrgQuotasUsageResponse:
       type: object
-      required: [orgSlug, computed_at, policy, enforced]
+      required:
+        - orgSlug
+        - computed_at
+        - policy
+        - enforced
       properties:
         orgSlug:
           type: string
@@ -2660,7 +3056,8 @@ components:
                 properties:
                   source:
                     type: string
-                    enum: [plan]
+                    enum:
+                      - plan
         included:
           description: Contractual limits included in the plan, as configured (no usage).
           additionalProperties: true
@@ -2688,13 +3085,52 @@ components:
         per_user_defaults:
           rpm: 20
           tpm: 20000
-
+    ReasoningEffort:
+      type: string
+      enum: [none, minimal, low, medium, high, xhigh, max]
+      description: Reasoning effort level, from the lowest to the highest.
+    ModelReasoning:
+      type: object
+      description: |
+        Reasoning effort levels of a model: the retrieved levels (set by
+        `POST /v1/test/capabilities` with `reasoning_levels`) and the
+        governance on top of them.
+      properties:
+        levels:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReasoningEffort'
+          description: Retrieved levels, in scale order.
+        source:
+          type: string
+          enum: [provider_api, probe]
+        retrieved_at:
+          type: string
+          format: date-time
+        none_mode:
+          type: string
+          nullable: true
+          enum: [disabled, between_tools, null]
+          description: With `none` among the levels, the thinking type that turns reasoning off on the Anthropic Messages format, as measured. Written by the probe.
+        available:
+          type: array
+          nullable: true
+          items:
+            $ref: '#/components/schemas/ReasoningEffort'
+          description: Governance - levels offered to callers, pruned to the retrieved levels on every retrieval. `null` means all retrieved levels.
+        default:
+          allOf:
+            - $ref: '#/components/schemas/ReasoningEffort'
+          nullable: true
+          description: Governance default level for a call without `reasoning_effort`.
     Model:
       type: object
       description: |
         Model catalogue document. The catalogue is the source of truth for
         provider routing, capabilities, pricing, and per-org availability.
-      required: [model_id, type]
+      required:
+        - model_id
+        - type
       properties:
         model_id:
           type: string
@@ -2703,7 +3139,12 @@ components:
         type:
           type: string
           maxLength: 64
-          enum: [completion, embeddings, image_generation, transcription, speech]
+          enum:
+            - completion
+            - embeddings
+            - image_generation
+            - transcription
+            - speech
           description: Model family.
         display:
           type: object
@@ -2743,7 +3184,14 @@ components:
           type: string
           maxLength: 64
           nullable: true
-          enum: [world, eu-west, eu-north, us-east, us-west, asia, null]
+          enum:
+            - world
+            - eu-west
+            - eu-north
+            - us-east
+            - us-west
+            - asia
+            - null
           description: |
             Optional carbon-region override. `null` (default) = the region the
             provider entry serving the model gives: its `carbon_region`, else
@@ -2780,9 +3228,14 @@ components:
               additionalProperties:
                 type: string
               description: 'Request-body parameters renamed for this model, e.g. `{"max_tokens": "max_completion_tokens"}`.'
+            max_request_tokens:
+              type: number
+              description: Embeddings only. The provider's ceiling on the tokens of one request, all texts together. The gateway fills each request to 90% of it, counting one token per 2 characters, and sends a request refused as too large again in smaller ones. Absent = 300000, the OpenAI limit. Vertex AI text embedding models accept 20000, which the catalogue sync fills when the model has none.
             api:
               type: string
-              enum: [chat_completions, responses]
+              enum:
+                - chat_completions
+                - responses
               description: Upstream API the model is called with. Absent = `chat_completions`. `responses` is needed by models that refuse function tools with a `reasoning_effort` on Chat Completions (GPT-6 family). Prefilled from the catalogue when the model is created, never changed by the catalogue sync.
             speech:
               type: object
@@ -2793,7 +3246,10 @@ components:
               properties:
                 provider:
                   type: string
-                  enum: [azure_speech, openai, google]
+                  enum:
+                    - azure_speech
+                    - openai
+                    - google
                 model:
                   type: string
                   description: 'The provider''s model (`gpt-4o-mini-tts`; for Google, a Gemini voice model such as `gemini-2.5-flash-tts`, none for the other Google voices): letters, digits, underscores, dots, colons and dashes.'
@@ -2802,7 +3258,7 @@ components:
                   description: azure_speech only. Name of a `config.providers.azure_openai` resource, whose key and custom domain speak the voices.
                 region:
                   type: string
-                  description: azure_speech, a regional endpoint (`swedencentral`) instead of the resource's custom domain. google, `eu` or `us`, the regional endpoint of Cloud Text-to-Speech instead of the global one, which a model saved without `region` uses (only the AI Governance form proposes `eu` by default). Google voices use the service account of `config.providers.vertex`.
+                  description: azure_speech, a regional endpoint (`swedencentral`) instead of the resource's custom domain. google, `eu` or `us`, the regional endpoint of Cloud Text-to-Speech instead of the global one. Google voices use the service account of `config.providers.vertex`.
                 hosting:
                   type: string
                   description: Where the provider runs, as shown to administrators.
@@ -2816,7 +3272,9 @@ components:
             `<model_id>/<id>` by voice sessions and `POST /v1/voice/preview`.
           items:
             type: object
-            required: [id, name]
+            required:
+              - id
+              - name
             properties:
               id:
                 type: string
@@ -2833,7 +3291,10 @@ components:
                 type: boolean
               gender:
                 type: string
-                enum: [female, male, neutral]
+                enum:
+                  - female
+                  - male
+                  - neutral
               sample_text:
                 type: string
                 maxLength: 300
@@ -2888,13 +3349,18 @@ components:
         enabled:
           type: boolean
           description: When `false`, the model is hidden from routing.
-
+        reasoning:
+          allOf:
+            - $ref: '#/components/schemas/ModelReasoning'
+          description: Stored reasoning effort levels and governance. Absent until probed.
     ModelCreateInput:
       type: object
       description: |
         Write-shape for `POST /v1/models` and each item of `PUT /v1/models`.
         `model_id` and `type` are required.
-      required: [model_id, type]
+      required:
+        - model_id
+        - type
       properties:
         model_id:
           type: string
@@ -2902,7 +3368,12 @@ components:
         type:
           type: string
           maxLength: 64
-          enum: [completion, embeddings, image_generation, transcription, speech]
+          enum:
+            - completion
+            - embeddings
+            - image_generation
+            - transcription
+            - speech
         display:
           type: object
         capabilities:
@@ -2916,7 +3387,14 @@ components:
           type: string
           maxLength: 64
           nullable: true
-          enum: [world, eu-west, eu-north, us-east, us-west, asia, null]
+          enum:
+            - world
+            - eu-west
+            - eu-north
+            - us-east
+            - us-west
+            - asia
+            - null
         end_of_life:
           type: string
           format: date
@@ -2930,7 +3408,6 @@ components:
         tags: {}
         org_slugs: {}
         enabled: {}
-
     ModelUpdateInput:
       type: object
       description: |
@@ -2941,7 +3418,12 @@ components:
         type:
           type: string
           maxLength: 64
-          enum: [completion, embeddings, image_generation, transcription, speech]
+          enum:
+            - completion
+            - embeddings
+            - image_generation
+            - transcription
+            - speech
         display:
           type: object
         capabilities:
@@ -2955,7 +3437,14 @@ components:
           type: string
           maxLength: 64
           nullable: true
-          enum: [world, eu-west, eu-north, us-east, us-west, asia, null]
+          enum:
+            - world
+            - eu-west
+            - eu-north
+            - us-east
+            - us-west
+            - asia
+            - null
         end_of_life:
           type: string
           format: date
@@ -2969,7 +3458,25 @@ components:
         tags: {}
         org_slugs: {}
         enabled: {}
-
+        reasoning:
+          type: object
+          nullable: true
+          description: |
+            Merged into the stored `reasoning` (probe fields kept); `null`
+            resets the governance (`available` and `default` to `null`).
+          properties:
+            available:
+              type: array
+              nullable: true
+              maxItems: 7
+              items:
+                $ref: '#/components/schemas/ReasoningEffort'
+              description: Levels offered to callers; each must be among the retrieved `levels`. `null` = all.
+            default:
+              allOf:
+                - $ref: '#/components/schemas/ReasoningEffort'
+              nullable: true
+              description: Default level; must be among the offered levels.
     ModelRegions:
       type: object
       properties:
@@ -2980,7 +3487,13 @@ components:
             properties:
               id:
                 type: string
-                enum: [world, eu-west, eu-north, us-east, us-west, asia]
+                enum:
+                  - world
+                  - eu-west
+                  - eu-north
+                  - us-east
+                  - us-west
+                  - asia
               label:
                 type: object
                 properties:
@@ -3003,7 +3516,6 @@ components:
           type: string
           nullable: true
           description: Where the suggestion comes from — `provider`, or `bedrock:<aws region>`.
-
     ProviderModels:
       type: object
       properties:
@@ -3047,7 +3559,8 @@ components:
           items:
             type: object
             additionalProperties: true
-            required: [id]
+            required:
+              - id
             properties:
               id:
                 type: string
@@ -3062,13 +3575,16 @@ components:
               registered:
                 type: boolean
                 description: Already registered in the models collection.
-
     ModelsListResponse:
       type: object
       description: |
         Pagination envelope used by `GET /v1/models` (Prisme.ai standard, not
         OpenAI's `{ object: "list", data: [...] }`).
-      required: [items, total, page, limit]
+      required:
+        - items
+        - total
+        - page
+        - limit
       properties:
         items:
           type: array
@@ -3090,36 +3606,44 @@ components:
         limit:
           type: integer
           description: Effective page size (server-capped at 100).
-
     ServingProvider:
       type: string
       nullable: true
-      enum: [openailike, bedrock, vertex, anthropic, openai, azure, null]
+      enum:
+        - openailike
+        - bedrock
+        - vertex
+        - anthropic
+        - openai
+        - azure
+        - null
       description: |
-        Type of the gateway provider entry that serves the model, and nothing
-        else from that entry. It is the provider type, not the configuration
-        key: `azure` is an entry of `providers.azure_openai.resources`
-        (matched on its `deployments`), the others are entries of
-        `providers.<type>` (matched on their `models`). Entries are walked in
-        the routing order (openailike, bedrock, vertex, anthropic, openai,
-        azure) and only count with their credentials, so the value is the
-        provider that serves the calls. `null` when no provider declares the
-        id: the model is not served. Independent of `display.brand`, which is
-        the maker.
-
+        Type of the gateway provider entry that serves the model: the
+        `provider` field of what `_resolve-provider-entry` finds, and nothing
+        else from that entry (no index, region, host or exclusions). It is the
+        provider type, not the configuration key: `azure` is an entry of
+        `providers.azure_openai.resources` (matched on its `deployments`), the
+        others are entries of `providers.<type>` (matched on their `models`).
+        Entries are walked in the routing order (openailike, bedrock, vertex,
+        anthropic, openai, azure) and only count with their credentials, so
+        the value is the provider that serves the calls. `null` when no
+        provider declares the id: the model is not served. Independent of
+        `display.brand`, which is the maker.
     Defaults:
       type: object
       description: Resolved default models per concern.
       properties:
         completions:
           type: object
-          required: [model_id]
+          required:
+            - model_id
           properties:
             model_id:
               type: string
         embeddings:
           type: object
-          required: [model_id]
+          required:
+            - model_id
           properties:
             model_id:
               type: string
@@ -3132,7 +3656,8 @@ components:
                 type: number
         image_generation:
           type: object
-          required: [model_id]
+          required:
+            - model_id
           properties:
             model_id:
               type: string
@@ -3175,10 +3700,10 @@ components:
               properties:
                 model_id:
                   type: string
-
     TestRequest:
       type: object
-      required: [modelId]
+      required:
+        - modelId
       properties:
         modelId:
           type: string
@@ -3187,15 +3712,19 @@ components:
         type:
           type: string
           maxLength: 32
-          enum: [embeddings, completions, image_generation]
+          enum:
+            - embeddings
+            - completions
+            - image_generation
           description: |
             Kind of test to run. Defaults to `completions` when omitted.
             `image_generation` generates one test image (image models cannot be
             reached through chat completions).
-
     TestResponse:
       type: object
-      required: [ok, response]
+      required:
+        - ok
+        - response
       properties:
         ok:
           type: boolean
