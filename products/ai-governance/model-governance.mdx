@@ -344,11 +344,11 @@ Each card also has a **Limit** field. Change it and click **Update Limits** to u
 
 ## Model pricing
 
-Every cost figure the platform shows you — Total Cost and Cost by Model in [Observability → LLM](/products/ai-governance/observability#llm-tab), the Cost ($) series in [Insights → Consumption](/products/ai-insights/consumption#llm-requests), the `llm.cost.monthly` quota metric above — is computed from prices **you** enter in the model catalog. The platform ships no price list and reads no provider invoice.
+Every cost figure the platform shows you — Total Cost and Cost by Model in [Observability → LLM](/products/ai-governance/observability#llm-tab), the Cost ($) series in [Insights → Consumption](/products/ai-insights/consumption#llm-requests), the `llm.cost.monthly` quota metric above — is computed from the model's prices: the ones set on the model, otherwise the reference price of the [catalogue entry](#reference-catalogue-recommended-metrics) it is linked to. The platform reads no provider invoice.
 
 ### How a cost is calculated
 
-On every call, the LLM Gateway multiplies the tokens actually consumed by the model's catalog prices. Without prompt caching:
+On every call, the LLM Gateway multiplies the tokens actually consumed by the model's prices (see [Where prices come from](#where-prices-come-from)). Without prompt caching:
 
 ```
 cost = prompt_tokens     × input_per_1m_tokens  / 1 000 000
@@ -369,14 +369,26 @@ The cache prices are the model's **Cached input (per 1M tokens)** and **Cache wr
 
 The result is rounded to 6 decimals and emitted on the `analytics.llm.completion` event, which is what every dashboard aggregates.
 
-There is **no multiplier and no margin** anywhere in the chain beyond those provider cache ratios. A displayed cost is tokens × your catalog price, and nothing else. If a dashboard total is off by a factor, the prices in the catalog are off by that same factor — that is the only place the discrepancy can come from.
+There is **no multiplier and no margin** anywhere in the chain beyond those provider cache ratios. A displayed cost is tokens × the model's price, and nothing else. If a dashboard total is off by a factor, the model's prices are off by that same factor — that is the only place the discrepancy can come from.
 
-### Prices are environment data, not a platform default
+### Where prices come from
 
-Prices are configuration, like credentials or quotas: each environment carries its own, and a platform administrator enters them. The providers' public list prices are a reasonable starting point. If you buy through a negotiated contract, a reseller, or committed-use discounts, enter **your contractual prices** instead — otherwise the dashboards report list price while you are billed something else.
+Prices are configuration, like credentials or quotas: each environment carries its own. For each call, the gateway takes:
+
+1. **The prices set on the model.** An explicit `0` is a price: the model is free.
+2. **Otherwise, the reference price of its catalogue entry**, when the model is [linked to the catalogue](#linking-a-model-to-the-catalogue-catalog_id), for chat completions, image generation and transcriptions. The usage event (`analytics.llm.completion`, `analytics.llm.image_generation` or `analytics.llm.transcription`) then carries `pricing_source: catalog`.
+3. **Otherwise, nothing**: the cost is 0.
+
+For a completion model, a price is set when both the input and the output prices are. Embeddings, speech and realtime voice use the model's own price only, never the catalogue's.
+
+The [reference catalogue](#reference-catalogue-recommended-metrics) holds the publishers' standard public list prices, in USD. They are a reasonable starting point, and the catalogue sync copies them into the models that have no price yet. The price you actually pay varies with the provider and the deployment mode. If you buy through a negotiated contract, a reseller, or committed-use discounts, or charge usage back with a margin, enter **your own prices** on the model: they always win over the catalogue.
+
+<Note>
+For example, the public AWS price list gives Claude Opus 4.6 on Bedrock in Paris at 5 / 25 USD per million input / output tokens with global inference, and 5.50 / 27.50 USD with the regional `eu.*` profile, 10% more. The catalogue gives the publisher's price, 5 / 25 USD.
+</Note>
 
 <Warning>
-**A model with no price costs 0, silently.** The gateway computes a cost only when **both** the input and the output price are set. Otherwise the cost is `0` — no error, no warning, no badge. The model keeps working, and it appears free in every dashboard, in the per-user chargeback table, and against the `llm.cost.monthly` quota.
+**A model with no price costs 0, silently.** When a model has no price of its own and is not linked to a catalogue entry with one, its cost is `0` — no error, no warning. The model keeps working, and it appears free in every dashboard, in the per-user chargeback table, against the `llm.cost.monthly` quota and against the per-user budget.
 
 Scale mistakes are just as quiet. The fields are **per 1M tokens**: entering a per-1K price there understates every cost by a factor of 1000, and nothing flags it.
 
@@ -385,13 +397,13 @@ Embedding models use the input price only; leaving their output price empty is n
 
 ### Costs are never recalculated
 
-A cost is frozen at the moment of the call and stored on the event. Correcting a price changes **future calls only** — history keeps whatever it was computed with. There is no backfill, so a period priced wrongly stays wrong in the dashboards. Fix the price as soon as you notice it, and treat the affected window as known-bad rather than waiting for it to correct itself.
+A cost is frozen at the moment of the call and stored on the event. Correcting a price, or a catalogue update for the models priced from it, changes **future calls only** — history keeps whatever it was computed with. There is no backfill, so a period priced wrongly stays wrong in the dashboards. Fix the price as soon as you notice it, and treat the affected window as known-bad rather than waiting for it to correct itself.
 
 Since v27.9.0, the LLM Gateway `recompute-usage-footprint` automation tells what a past period really weighs. Given an organization (`orgSlug`) and a window (`from`, optionally `to`), it recomputes the cost, energy and carbon footprint of its calls with the models' **current** settings — prices, region, energy per token — next to the values recorded at the time, per model and per week. It is a read-only support tool: nothing is written back to the events or the dashboards, which keep the recorded values.
 
 ### Currency
 
-Dashboards label costs `$`. The platform performs no conversion: whatever number you enter is the number displayed. If your contract is in euros, entering euro prices makes every dashboard read euros under a `$` sign — pick one currency per environment and stay with it.
+The platform works in USD: dashboards label costs `$`, budgets are set in USD, and the catalogue's reference prices are in USD. It performs no conversion: whatever number you enter is the number displayed. Entering euro prices makes every dashboard read euros under a `$` sign, compares them with budgets set in USD, and mixes them with the USD of the models priced from the catalogue. Enter every price in USD.
 
 ### Setting prices in Govern
 
@@ -405,6 +417,14 @@ Reserved to platform superadmins.
 Both fields take the price of **one million** tokens. For a model listed at $2.50 per million input tokens and $10.00 per million output tokens, enter `2.5` and `10`.
 
 The new price applies to the next call.
+
+When the model is linked to a catalogue entry and has no price yet, the form pre-fills the price fields with the entry's reference price. Nothing is saved until you save the model. An info icon next to the **Pricing** heading shows that reference price. Image generation and transcription models have their own **Pricing** block: per image or per audio minute, or per token.
+
+In the list, the **Pricing** column shows the prices saved on each model, and marks the others **No pricing configured** or **Incomplete pricing**. A model priced from its catalogue entry at call time is still marked: run [Update from catalogue](#using-the-catalogue-in-govern) to save its prices. **Columns**, above the list, shows or hides the column.
+
+<Frame>
+  <img src="/images/ai-governance-models-pricing-column.png" alt="Platform models list with the Pricing column: two embedding models with their input price per 1M tokens, and one marked No pricing configured" />
+</Frame>
 
 <Warning>
 **Bulk import replaces the entire catalog.** Importing a JSON catalog from the **⋮** menu (**Import JSON**) is a wholesale replacement, not a merge: **every model absent from the file is deleted**, and the prices carried by the file overwrite the ones in place.
@@ -420,7 +440,7 @@ The two are independent in the data but must stay consistent in practice: a mode
 
 ### Checklist after adding or importing models
 
-- Every enabled `completion` model has **both** prices set.
+- Every enabled `completion` model has **both** prices set: none is marked **No pricing configured** or **Incomplete pricing** in the **Pricing** column.
 - Prices are per **1M** tokens, in a single currency across the environment.
 - Every embedding model has its input price set.
 - Each `cost_tier` is consistent with the model's actual prices.
@@ -446,16 +466,16 @@ PATCH {api}/v2/workspaces/slug:llm-gateway/webhooks/v1/models/{model_id}
 The optional cache prices are `cache_read_per_1m_tokens` and `cache_write_per_1m_tokens` (`0` = free; a negative or `null` value is ignored). The model cache is flushed automatically, so the new price applies to the next call.
 
 <Note>
-The PATCH **replaces the whole `pricing` object** — it does not merge field by field. Always send both keys, even when changing one (and the cache prices you want to keep): sending only `output_per_1m_tokens` drops the input price, and the model silently falls back to a cost of 0.
+The PATCH **replaces the whole `pricing` object** — it does not merge field by field. Always send both keys, even when changing one (and the cache prices you want to keep): sending only `output_per_1m_tokens` drops the input price, and the model silently falls back to its catalogue price, or to a cost of 0 when it is not linked.
 </Note>
 
 The bulk import of the **⋮** menu corresponds to [`PUT /v1/models`](/llm-gateway/models/bulk-replace-the-entire-model-catalogue), with the same wholesale-replacement behavior: every model absent from the body is deleted.
 
 ## Reference catalogue (recommended metrics)
 
-The LLM Gateway ships a **reference catalogue**: Prisme.ai's recommended values for the Metrics block of each known model. It covers completion and embedding models, and is maintained with the platform: it changes only when the LLM Gateway workspace is updated.
+The LLM Gateway ships a **reference catalogue**: Prisme.ai's recommended values for the Metrics block of each known model. It covers completion, embedding, image generation and transcription models, and is maintained with the platform: it changes only when the LLM Gateway workspace is updated.
 
-For each model, the catalogue recommends an eco score, a cost tier, an energy per token and a PUE profile (completion models only), gives an indicative provider list price, and describes the model: type, context window, maximum response tokens, end-of-life date, capabilities, embedding dimensions, and the request parameters to exclude or rename. `energy_per_token` follows the method described in [Carbon Footprint](/products/ai-governance/carbon-footprint); `eco_score` and `cost_tier` are tiers derived from energy and from the reference price. The reference price is **never written** to your models: see [Prices are environment data](#prices-are-environment-data-not-a-platform-default).
+For each model, the catalogue recommends an eco score, a cost tier, an energy per token and a PUE profile (completion models only), gives the publisher's public list price, and describes the model: type, context window, maximum response tokens, end-of-life date, capabilities, embedding dimensions, and the request parameters to exclude or rename. `energy_per_token` follows the method described in [Carbon Footprint](/products/ai-governance/carbon-footprint); `eco_score` and `cost_tier` are tiers derived from energy and from the reference price. The reference price prices the calls of a linked model that has no price of its own, and the sync copies it into the models that have none: see [Where prices come from](#where-prices-come-from).
 
 Reading the catalogue changes nothing in your environment.
 
@@ -468,15 +488,28 @@ Reserved to platform superadmins, in **Govern → Models**.
 - The **Reference model (optional)** select (**Modèle de référence (facultatif)** in the French interface), right after the **Type**, links the model to a catalogue entry. It lists only the catalogue models of the chosen type (a **Multimodal** model counts as **Completion**), and is not shown for a type the catalogue has none of, such as **Speech synthesis**, unless the model is already linked. When it is empty, it is pre-selected by matching the model id, and re-matched as you type the id, until you pick a model yourself; the line **Recognised as …, details prefilled.** under the select then tells you so (**Recognised as ….** when editing a model). Otherwise the help under the select explains that the matching catalogue model prefills the details (name, capabilities, limits, end of life), and that **Update from catalogue** refreshes them later, except the name. Changing the type unlinks a model of another type; switching between **Completion** and **Multimodal** keeps the link. Choose **None** to unlink the model.
 - Next to each metric (Eco Score, Cost Tier, Energy/Token, PUE Profile), the training date and the context window, a **Prisme.ai suggestion** badge shows the recommended value when yours differs. **Apply** copies it into the field. A suggestion bar does the same for capabilities, listing only the flags that differ.
 - On a new model, the fields you have not touched are pre-filled from the linked entry, including the **End of life** date, the request-handling flags (forced tool choice, [system messages sent mid-conversation](#system-messages-sent-mid-conversation)) and the parameters to exclude or rename (see [Per-model exclusions and renames](#per-model-exclusions-and-renames)).
-- An info icon on the **Pricing** heading shows the entry's reference price. It is indicative only and is never copied into your prices.
+- An info icon on the **Pricing** heading shows the entry's reference price per 1M input and output tokens, in USD; the actual price depends on your provider and region. When the model has no price, the price fields are pre-filled with it; a price you set is kept.
 
 Nothing is saved until you save the model.
 
-**From the ⋮ menu, Update from catalogue** (**Mettre à jour depuis le catalogue**) opens a window with three tabs, each with its own **Apply all** that only acts on that tab:
+<Frame>
+  <img src="/images/ai-governance-model-reference-price.png" alt="Pricing block of a model form, input and output prices filled in, with the tooltip of the info icon giving the Prisme.ai reference price per 1M input and output tokens in USD and noting that the actual price depends on the provider and region" />
+</Frame>
 
-- **To update** runs the [sync](#aligning-an-environment-with-the-catalogue) as a dry run and lists, per model, each metric that differs, as old value → recommended value, along with the models about to be linked to an entry. **Apply** on a row applies that model only; **Apply all** applies every row.
+**From the ⋮ menu, Update from catalogue** (**Mettre à jour depuis le catalogue**) opens a window with four tabs. **Apply all**, on the first two, only acts on its own tab:
+
+- **To update** runs the [sync](#aligning-an-environment-with-the-catalogue) as a dry run and lists, per model, each value that changes, as old value → recommended value, along with the models about to be linked to an entry. It includes the reference prices about to fill a model with no price. **Apply** on a row applies that model only; **Apply all** applies every row.
 - **Kept values** lists what the sync deliberately does not overwrite: values set on your models that differ from the catalogue, such as excluded or renamed parameters, the forced tool choice flag or the mid-conversation system messages flag, which can depend on the host serving the model. **Apply** replaces them with the catalogue value, model by model.
-- **Add models** lists the [model ids declared but not registered](#models-declared-but-not-registered). Pick the catalogue entry for each (one is pre-selected by matching) and add the model in one click: it is created with the entry's spec and recommended metrics. Set its prices afterwards — they are not filled in (see [Model pricing](#model-pricing)).
+- **Unlinked models** lists the registered models with no catalogue entry, with their count in the tab title. **Link to** links a model to the entry its id suggests; otherwise, choose the entry in the list next to it. Only entries of the model's type are offered. The link is saved at once and the **To update** tab is refreshed: it then proposes the entry's values for that model, its reference price included when the model has none.
+- **Add models** lists the [model ids declared but not registered](#models-declared-but-not-registered). Pick the catalogue entry for each (one is pre-selected by matching) and add the model in one click: it is created with the entry's spec, recommended metrics and reference prices. Check the prices afterwards (see [Where prices come from](#where-prices-come-from)).
+
+<Frame>
+  <img src="/images/ai-governance-catalog-unlinked.png" alt="Update from catalogue window on the Unlinked models (21) tab: each unlinked model with a Link to button for the suggested catalogue entry and a Choose a catalogue model list" />
+</Frame>
+
+<Frame>
+  <img src="/images/ai-governance-catalog-sync-pricing.png" alt="To update tab of the Update from catalogue window: a model without a price about to receive the catalogue's input and output prices per 1M tokens, with its Apply button" />
+</Frame>
 
 <Warning>
 **Apply all overwrites the four metrics on every listed model**, including values you set on purpose. Check the old → new table first, and use the per-row **Apply** when only some models should change.
@@ -495,7 +528,7 @@ Reading the reference catalogue requires read access to models. For each model, 
 | `key` | Canonical model id, e.g. `claude-sonnet-4-6` |
 | `aliases` | Known deployment ids for the same model, e.g. `vertex-claude-sonnet-4-6` |
 | `suggested` | Recommended `eco_score`, `cost_tier`, `energy_per_token`, `pue_profile` (completion models only) |
-| `reference_pricing` | Indicative provider list price, in USD. **Never written** to your models: see [Prices are environment data](#prices-are-environment-data-not-a-platform-default) |
+| `reference_pricing` | The publisher's public list price, in USD. Prices the calls of a linked model with no price of its own, and is copied by the sync into the models with none: see [Where prices come from](#where-prices-come-from) |
 | `spec` | Type, context window, maximum response tokens (`max_response_tokens`), end-of-life date (`end_of_life`), capabilities, embedding dimensions, and request handling (`provider_config`: forced tool choice, mid-conversation system messages, `exclude_params`, `rename_params`, and `api`: `responses` for models that need the Responses API, such as the GPT-6 family. `api` only prefills a model when it is created and the catalogue update never changes it) |
 
 The response also states its `methodology_version`, `source` and `verified_at` date.
@@ -517,7 +550,7 @@ Set `catalog_id` when creating or editing a model ([`POST /v1/models`](/llm-gate
 The sync brings the environment's models in line with the catalogue. In Govern, it is what the **To update** tab of **Update from catalogue** runs (see [Using the catalogue in Govern](#using-the-catalogue-in-govern)): run as a dry run when the window opens, then applied by **Apply** or **Apply all**. Per model:
 
 1. **Back-fill `catalog_id`** when the model has none. The model id is matched against catalogue keys and aliases, ignoring case and separators (`-`, `.`, `_`, `:`, spaces), then again after stripping common deployment prefixes (`az-`, `azure-`, `vertex-`, `gcp-`, `bedrock-`, `aws-`, `openai-`, `oai-`, `ovh-`). An exact match always wins over a looser one.
-2. **Apply the recommended metrics** of the entry found by `catalog_id`. Only the selected `metrics` fields are updated; pricing and every other field are left as they are. Embedding entries carry no recommended metrics, so embedding models only get their `catalog_id` and the spec fields of step 4.
+2. **Apply the recommended metrics and the reference price** of the entry found by `catalog_id`. Only the selected `metrics` fields are updated. The reference price fills `pricing` only when the model has no price at all: a price already set, even `0`, is kept. Embedding, image generation and transcription entries carry no recommended metrics, so these models only get their `catalog_id`, their reference price and the spec fields of step 4.
 3. **Fill the request-handling flags** on completion models that have no value yet. **Accepts forced tool choice** (`provider_config.supports_forced_tool_choice`) and **Accepts system messages mid-conversation** (`provider_config.supports_mid_conversation_system`, see [System messages sent mid-conversation](#system-messages-sent-mid-conversation)) are unchecked, that is set to `false`, on the models the catalogue lists as refusing them. An unset flag already means accepted, so models the catalogue lists as accepting are not changed. The rest of the Provider Config is kept. A value already set on the model is never overwritten. If it differs from the catalogue, the model is listed under **Kept values** (`divergent`).
 4. **Apply the spec fields.** `end_of_life`, `limits.max_response_tokens` and the **Capabilities** follow the catalogue: they are updated whenever the catalogue differs (providers move their retirement dates; the maximum and what the model accepts are facts about the model). For capabilities, the sync sets the flags the catalogue defines (`text`, `vision`, `image`, `audio`, `file.enabled`); a flag missing on the model counts as unchecked. A file size limit you set (`file.max_size` above 0) is kept, otherwise the catalogue's is taken once files are enabled. Other keys of `capabilities` are left as they are. A deployment that does not accept one of them (for instance no file input) must be left out with `fields` or `model_ids`, or unchecked afterwards. `limits.context` (**Context window**), `provider_config.exclude_params` and `provider_config.rename_params` are only filled when the model has none: a value you set is kept, and listed under **Kept values** (`divergent`) when it differs from the catalogue. `provider_config.api` is never changed: a model already served works with the API it has. **Response Tokens** (`limits.response_tokens`) is never synced: it is your environment's default output per call — the `max_tokens` the gateway sends when the caller sets none, and the share of the context window agents without their own limit keep for the answer.
 5. **Release carbon regions that change nothing.** On every model, with or without a catalogue entry: a stored carbon region equal to what its provider entry gives (or to World when the provider gives none), or not one of the six regions, is cleared so the model follows its provider again. Earlier versions required a region and filled it once from the provider, so such a value was rarely a deliberate choice. A region that differs from the provider is an override and is kept.
@@ -544,7 +577,7 @@ POST {api}/v2/workspaces/slug:llm-gateway/webhooks/v1/models/catalog/sync
 |---|---|---|
 | `dry_run` | `true` | Report what would change, write nothing. Send `false` to apply. |
 | `model_ids` | all models | Restrict the sync to these models. |
-| `fields` | the four metrics, `supports_forced_tool_choice`, `supports_mid_conversation_system`, `end_of_life`, `max_response_tokens`, `context`, `capabilities`, `exclude_params`, `rename_params` and `region` | Restrict which fields are updated. |
+| `fields` | the four metrics, `supports_forced_tool_choice`, `supports_mid_conversation_system`, `honors_tool_choice_none`, `supports_user_after_tool`, `end_of_life`, `max_response_tokens`, `context`, `capabilities`, `exclude_params`, `rename_params`, `max_request_tokens`, `pricing` and `region` | Restrict which fields are updated. Without `pricing`, no price is saved, but a linked model without a price is still priced from the catalogue at each call. |
 
 The response lists what was (or would be) done:
 
