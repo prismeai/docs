@@ -181,6 +181,25 @@ By default, the API gateway only accepts cross-origin requests from `CONSOLE_URL
 
 A request from an opaque origin, such as `Origin: null` sent by a sandboxed iframe or a local file, only receives anonymous CORS access (`Access-Control-Allow-Origin: *`, without credentials), whatever the allowlist: the published public pages of a workspace run in such a sandbox and can call public webhooks, but never with the session of their visitor. Any website can make the same anonymous calls by running in a sandbox. Calls that relied on the visitor's cookies from a sandboxed iframe or a `file://` page are refused: send a token in the `Authorization` header, or serve the page from an allowed origin.
 
+### Headers your reverse proxy must let through
+
+<Info>Updated in v27.12.0: `If-Match`.</Info>
+
+The console and the SDK talk to the api-gateway with the headers below. If your reverse proxy, ingress or WAF only lets an allowlist of headers through, add all of them, or the matching feature breaks.
+
+**Request headers** (browser and API clients to the api-gateway):
+
+| Header | Used for |
+|---|---|
+| `Authorization` | The access token of the user, or a personal access token (`Bearer`). |
+| `Content-Type`, `Accept-Language` | The body format, and the language of the answers and errors. |
+| `x-prismeai-csrf-token` | Protects every write made with the session cookie. Renamed by `CSRF_TOKEN_HEADER`. |
+| `x-prismeai-org-slug` | The organization a request runs in, for members of several organizations. |
+| `x-prismeai-api-key` | A workspace API key. |
+| `If-Match` | The version a policy change replaces, sent by AI Governance. Without it, the api-gateway refuses every policy change (**428**). |
+
+**Response headers** the browser must be able to read (the api-gateway exposes them through CORS): `X-Correlation-Id`, `X-Prismeai-Session-Id`, `X-Has-More`, `x-prismeai-csrf-token`, `x-prismeai-org-slug` and `x-prismeai-client-id` (renamed by `OIDC_CLIENT_ID_HEADER`).
+
 ---
 
 ## Exposing several front-end domains
@@ -261,7 +280,7 @@ Adding a new front domain later is then a three-line change: add it to `global.c
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `UPLOADS_MAX_SIZE`<br/>Helm: `prismeai-api-gateway.env`, `prismeai-workspaces.env`, `prismeai-runtime.env` | `100000000` (100 MB) | Max user upload size in bytes. The chart sets this on all three services; lower it if you want to clamp uploads further. `prismeai-workspaces` sends each uploaded file to the object storage in a single request, which caps this value at 5 GiB with S3 and 5000 MiB with Azure Blob Storage. |
-| `UPLOADS_ALLOWED_MIMETYPES`<br/>Helm: `prismeai-workspaces.env` | - | Comma-separated MIME types accepted on upload. Recommended: `image/*,text/*,video/*,audio/*,application/*,font/*,message/rfc822`. |
+| `UPLOADS_ALLOWED_MIMETYPES`<br/>Helm: `prismeai-workspaces.env` | `image/*,text/*,video/*,audio/*,application/*,font/*` | Comma-separated MIME types accepted on upload. The chart sets `image/*,text/*,video/*,audio/*,application/*,font/*,message/rfc822`. |
 | `REQUEST_MAX_SIZE`<br/>Helm: `prismeai-functions.env`, `prismeai-api-gateway.env` | `1mb` | Max request body size accepted by the service. Raise `prismeai-functions` to `20mb` for code-heavy automation payloads. |
 | `REQUEST_MAX_SIZE`<br/>Helm: `prismeai-runtime.env` | `50mb` | Max JSON request body accepted by the runtime, counted after decompression. A larger body gets `413`. Set a size such as `100mb` if automations receive larger JSON bodies: the runtime does not start on an unreadable value (`unlimited`, `0`). Multipart uploads stay bounded by `UPLOADS_MAX_SIZE`. |
 | `UPLOADS_TMP_DIR`<br/>Helm: `prismeai-workspaces.env` | `prismeai-uploads` in the system temporary folder (`/tmp/prismeai-uploads`) | Folder where `prismeai-workspaces` writes uploaded files and imported workspace archives before storing or importing them, so that their size does not count in the service memory. See [Temporary disk for uploads and imports](#temporary-disk-for-uploads-and-imports). Introduced in v27.11.0. |
@@ -364,7 +383,7 @@ The runtime connects to the speech providers itself, through `HTTP_PROXY` / `HTT
 
 A client authenticates with its access token, in the `Authorization` header or in the WebSocket sub-protocol, as the mobile apps do. A browser page of the platform can also rely on the session cookie. The api-gateway accepts the cookie only from the origins its CORS rule accepts: `CONSOLE_URL`, the workspace custom domains and `CORS_ADDITIONAL_ALLOWED_ORIGINS` (see [CORS](#cors)). A third-party site that opens a voice session must be in that list, or pass a token. The token never goes in the query string.
 
-The session runs in the organization given by the `org` query parameter (`?org=<organization slug>`): its governance applies and it pays for the session. The api-gateway refuses the connection when the user is not a member of that organization or when that organization is not active, unless they are a platform administrator. Without `org`, the api-gateway takes the organization last chosen with the deprecated `PUT /v2/user/active-org`, if the user is still a member of it, and otherwise the first active organization the user belongs to. That may not be the organization the client shows: a client that works on one organization passes it, as the platform's chat does.
+The session runs in the organization given by the `org` query parameter (`?org=<organization slug>`): its governance applies and it pays for the session. The api-gateway refuses the connection when the user is not a member of that organization or when that organization is not active, unless they are a platform administrator. Without `org`, the api-gateway takes the organization last chosen with the deprecated `PUT /v2/user/active-org`, if the user is still a member of it, and otherwise the first active organization the user belongs to. That may not be the organization the client shows: a client that works on one organization passes it, as the platform's chat and the mobile apps do.
 
 ### Size and protect the runtime
 
@@ -449,6 +468,43 @@ config:
 A missing or `0` value falls back to its default. Both windows start with the first use and are fixed, not sliding. When a session opens, it reserves the rest of the daily time, up to `session_minutes`. The runtime closes the session once that reservation is used, and gives back what the session did not use when it ends. A session refused for its quota closes with `QUOTA_EXCEEDED`, and the message tells the user when to try again.
 
 To deploy the keys, edit `index.yml` and run a platform pull, or change them live with `PATCH /v2/workspaces/{workspaceId}/config`, as described in **Deploying them** under **Requiring identity headers** in [Model governance](/products/ai-governance/model-governance) (a pull does not rewrite the configuration when `index` is excluded). That endpoint replaces the whole `value` object: send the complete configuration, providers included, or you wipe the gateway's configuration.
+
+### Realtime transcription
+
+The LLM Gateway serves a realtime transcription relay at `wss://<api host>/v2/workspaces/slug:llm-gateway/ws/v1/realtime`, used by Builder apps (see [Realtime transcription in an app](/products/ai-builder/realtime-transcription)). It goes through the same `workspaceWs` route as the voice sessions, and runs on the runtime's `transcription` WebSocket module: `WS_DISABLED_MODULES=transcription` turns it off.
+
+Unlike voice sessions, it accepts a transcription model on Azure OpenAI or on OpenAI (`providers.openai`, or an `openailike` entry on `api.openai.com`). The model choice is described in [Model governance](/products/ai-governance/model-governance#realtime-transcription). Its keys live under `config.value.realtime_transcription` of the LLM Gateway workspace, deployed like the voice quotas:
+
+```yaml
+realtime_transcription:
+  stt_model: my-transcribe-model     # used when the organization's default is not a realtime model
+  noise_reduction: far_field         # near_field or far_field; none by default
+  turn_detection:
+    silence_duration_ms: 500         # silence that ends a segment, 200 to 2000
+  quotas:
+    per_user:
+      sessions_per_hour: 20
+      minutes_per_day: 480
+      session_minutes: 240
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `stt_model` | `voice.stt_model` | Catalog id of the realtime transcription model. |
+| `noise_reduction` | none | Noise reduction of the provider. `far_field` suits a meeting-room microphone. |
+| `turn_detection.silence_duration_ms` | `500` | Silence, in milliseconds, that ends a transcribed segment (200 to 2000). The client may change it. |
+| `quotas.per_user.sessions_per_hour` | `20` | Sessions a user may open per hour. |
+| `quotas.per_user.minutes_per_day` | `480` | Session time a user may spend per 24 hours. |
+| `quotas.per_user.session_minutes` | `240` | Time one session reserves when it opens. Keep it equal to `TRANSCRIPTION_MAX_SESSION_MS`. |
+
+The quotas work like the voice quotas, with counters of their own. The runtime bounds each connection itself:
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `TRANSCRIPTION_MAX_SESSION_MS`<br/>Helm: `prismeai-runtime.env` | `14400000` (4 h) | Maximum duration of a realtime transcription session. |
+| `TRANSCRIPTION_IDLE_MS`<br/>Helm: `prismeai-runtime.env` | `300000` (5 min) | A session that receives no audio for this long is closed. Silence is audio: only a client that stopped sending is cut. |
+
+A session lasts up to 4 hours: the runtime pings it every `WS_PING_INTERVAL_MS`, so keep the idle timeouts of the proxies above that interval, as for voice sessions.
 
 ---
 
