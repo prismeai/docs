@@ -73,6 +73,7 @@ The `app` object offers the following methods. Each namespace is available when 
 | Tools of the workspace MCP endpoint | `app.callServerTool(name, args)`, `app.readServerResource(uri)` | |
 | Route of the app, kept in the page URL | `app.navigation.current()`, `app.navigation.navigate(path)`, `app.navigation.onChange(listener)` | A page route appears as `/p/<slug>#/<route>` |
 | Files | `app.files.upload(blob, { name, public })`, `app.files.download(urlOrBlob, filename)` | Upload at most 10 MB, download at most 20 MB |
+| Live transcription of the microphone ([Realtime transcription in an app](/products/ai-builder/realtime-transcription)) | `app.realtime.connect({ language })`, an object that behaves as a `WebSocket` | Signed-in users only; 2 connections, frames at most 256 KB, 3,000 frames per 10 seconds per connection |
 | Values kept in the browser, per app, across reloads (not shared between devices) | `app.storageGet`, `app.storageSet`, `app.storageDelete`, `app.storageKeys` | 100 KB per app, 200 keys, 20 KB per value |
 
 ## Open the app's agent
@@ -169,6 +170,101 @@ npm run release         # build and deploy to the workspace
 - **Builder round trip:** `npm run check` lists the imports Builder cannot compile (packages not listed above). An app that has some still builds and deploys from the repository, but its Builder preview and **Deploy** fail.
 
 Apps in the shared format keep the repository's `legacy-shared` branch.
+
+## Run your app in the mobile app
+
+The Prisme.ai app on iPhone, iPad, Mac and Android opens the apps of the organization menu full screen. An organization administrator adds your app to the menu, or sets it as the home page, in the [Menu Editor](/products/ai-governance/platform-customization#menu-editor). The rules below apply to isolated apps; most also apply to apps in the shared format and to the platform's built-in apps (see [Apps that are not isolated](#apps-that-are-not-isolated)).
+
+### How the app is opened
+
+- **Address:** the mobile app loads `/p/<workspace slug>`, followed by the rest of the menu link (path, query, `#` route), unchanged. A menu link to `/apps/<workspace slug>…` opens the same page.
+- **Full screen:** your app fills the screen, edge to edge, with no platform header, sidebar or menu around it. The user is already signed in: the mobile app opens the page with the user's account and never shows a sign-in page.
+- **Home page:** when the organization's home page (`navigation.homePage`) is an app, for example `/apps/<workspace slug>`, the mobile app opens it at launch and when the user selects the logo in the menu. When it is the chat, or a value the mobile app cannot open as an app, launch and logo lead to the chat. A `#` route or a query in the home page is not accepted (see [Home Page](/products/ai-governance/platform-customization#home-page)).
+- **Keyboard:** the keyboard shortens the page instead of covering it, so the field being edited stays visible.
+- **Gestures:** the page does not bounce and has no pull-to-refresh. The left edge of the screen opens the menu with a swipe: do not start your own horizontal gestures there.
+
+### Detect the mobile app
+
+In the mobile app, the page's `<html>` element has `data-host="ios"` or `data-host="android"`, and the user agent ends with `PrismeChat/<version> (iOS)` or `PrismeChat/<version> (Android)`. In a browser, neither is present.
+
+An isolated app is mounted in a shadow root of the page: it shares the page's document, but its CSS cannot select the page's `<html>`. Read the attribute from your code and set a class on your app's root element:
+
+```tsx
+// "ios", "android", or undefined in a browser
+const host = document.documentElement.dataset.host
+
+export default function App({ app }) {
+  return <div className={host ? `app in-mobile-app host-${host}` : 'app'}>{/* ... */}</div>
+}
+```
+
+```css
+.in-mobile-app .toolbar { min-height: 44px; }
+```
+
+### Keep the top-left corner free
+
+On a phone, the menu button of the mobile app floats over the top-left corner of your app. It reserves no space: your page runs under it. Keep that corner free of controls, for example by indenting your top bar with `--prisme-host-inset-start`, the width to leave free:
+
+```css
+.toolbar {
+  padding-inline-start: var(--prisme-host-inset-start, 0px);
+}
+```
+
+The value differs between iOS and Android, and is `0px` when the menu is pinned beside the app (no button), for example on iPad, Mac or an Android tablet with a wide window. It follows rotation and window resizing live. Always read the variable, never hard-code a width. Outside the mobile app the variable does not exist and the fallback applies. CSS variables cross the shadow root, so an isolated app can use it directly.
+
+The same principle applies to the top-right corner of views shown in the chat (see [Design the view for the mobile app](/products/agent-factory/mcp-app-views#design-the-view-for-the-mobile-app)).
+
+### Leave the safe areas to the mobile app
+
+The mobile app keeps your content clear of the camera, notch, rounded corners and home indicator: it pads the scrolling area of an isolated app, so its content starts below the status bar, scrolls under it, and ends above the home indicator. Do not add your own safe-area padding, and do not pad `html` or `body`: the page would scroll twice or leave empty bands.
+
+The page also exposes `--prisme-safe-top`, `--prisme-safe-bottom`, `--prisme-safe-left` and `--prisme-safe-right` on `<html>`, in pixels: the window's safe areas, updated on rotation, with `--prisme-safe-bottom` at `0px` while the keyboard is open. They are absent outside the mobile app.
+
+### Follow the theme
+
+The page follows the appearance chosen in the mobile app (light or dark, dark during voice mode), and switches live when it changes. An isolated app receives it like on the web: the `dark` class and `data-theme` on its theme root, so Tailwind `dark:` variants work, and the host's style variables such as `--color-background-primary`, `--color-text-primary` and `--color-border-primary`. Use these variables and variants, never hard-coded colors. The organization's brand colors are left unchanged.
+
+### Navigate inside your app
+
+Several menu entries can point to the same app, for example `/apps/<workspace slug>#/today` and `/apps/<workspace slug>#/accounts`. The mobile app keeps one page for your app and moves inside it instead of reloading it:
+
+- a different `#` route on the same path sets `location.hash`, which fires `hashchange`;
+- a different path or query calls `history.pushState`, then dispatches a `popstate` event.
+
+Make your router react to `hashchange` and `popstate`. `app.navigation.onChange` already does for an app that uses `app.navigation`. On Android, the back button walks back through the page's history first.
+
+### Links and downloads
+
+| Your page opens | The mobile app shows |
+|---|---|
+| A link to the chat (`/`, `/apps/secure-chat…`) | The native chat, with the agent or conversation of the link |
+| A link to another app (`/apps/<slug>…`, `/p/<slug>…`) | That app, full screen |
+| Another page of the platform, such as `/builder` | An in-app browser where the user is signed in |
+| An external `http(s)` link | The system browser |
+| A `mailto:` or `tel:` link | The matching system app |
+
+`target="_blank"` and `window.open` follow the same table; they never open a second page of your app. A download, for example with `app.files.download`, goes to a temporary file and opens the system share sheet.
+
+### When the page reloads
+
+When the user goes back to the chat, the mobile app hides your app without closing it: reopening it shows the same state, including a form being filled. Media are paused while the app is hidden or in the background. After more than 5 minutes hidden behind the chat, the page reloads when the user reopens it. Time spent in the background (another app, a locked screen) does not count: coming back from another app never reloads the page. Switching organization or signing out closes the page.
+
+### Apps that are not isolated
+
+Apps in the shared format and the platform's built-in apps open the same way, with the same `data-host` attribute, user agent, variables, links and navigation. Their CSS can select `html[data-host]` directly. The theme follows the `dark` class on `<html>` and the platform's theme variables.
+
+### Known limits
+
+- A page that is not an isolated app does not get the safe-area padding yet: its first and last lines can sit under the status bar or the home indicator.
+- The button of the app's agent (see [Open the app's agent](#open-the-apps-agent)) can overlap the bottom of your content.
+
+### Check in the mobile app
+
+1. Ask an organization administrator to add a menu entry with the link `/apps/<workspace slug>`, then open it from the menu of the mobile app. Your app shows full screen, without signing in, and its top bar leaves the menu button free.
+2. Switch the mobile app's appearance between light and dark. Your app follows without reloading.
+3. Select an external link of your app. It opens in the system browser.
 
 ## Verify the result
 

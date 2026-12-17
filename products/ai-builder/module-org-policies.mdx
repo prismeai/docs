@@ -10,9 +10,11 @@ Runtime modules are the built-in capabilities you call from automations, and the
 1. the **platform** document, with its merge rules;
 2. the platform entry of the organization's **plan** (`plan:<plan>`), then the platform entry of the organization (`org:<slug>`);
 3. the **organization** document;
-4. the organization **entries** of the subject: its role (`role:<slug>`), its groups in the alphabetical order of their slugs (`group:<slug>`), then the user (`user:<id>`).
+4. the organization **entries** of the subject: its role (`role:<slug>`) and its groups (`group:<slug>`) as one level, then the user (`user:<id>`).
 
-Each layer overrides the previous one field by field, then the platform merge rules apply (`locked`, `ceiling`, `floor`, `subset`, `union`). Expired entries are ignored. Policies and entries are written through the API (`/v2/orgs/{orgSlug}/policies`). The module reads them, counts the [quotas](#quotas-consumequota-and-getquota) they define, and lets a product [seed its platform policy](#seedplatformpolicy-the-platform-policy-of-a-product) when it is installed.
+Between the role and the groups, the **highest number wins, field by field**, whichever entry sets it: a role's `rpm` and a group's `tpm` can each apply. `0` is a value like any other, below the rest: to set no limit, leave the field out. A value that is no number (boolean, string, list) applies the role first, then the groups in the alphabetical order of their slugs, the last winning. The `user:` entry comes after and always wins. A declared [quota](#quotas-consumequota-and-getquota) is compared whole instead (see below).
+
+Each layer overrides the previous one field by field, then the platform merge rules apply (`locked`, `ceiling`, `floor`, `subset`, `union`). Expired entries are ignored. Policies and entries are written through the API (`/v2/orgs/{orgSlug}/policies`), or by super admins from [AI Governance](/products/ai-governance/policies) for the platform layer. `GET /v2/orgs/{orgSlug}/policies?include=platform` also lists the policies the platform declares that the organization has not overridden yet (`version` 0), each with its `layers` (`platform`, `org`) and the platform `quotas` declaration, never the platform entries. A policy can carry a `title`, its display name by language (`{ "en": "LLM budgets", "fr": "Budgets LLM" }`), shown by AI Governance instead of `product/name`; like the other fields, a `PUT` that leaves it out drops it. The module reads them, counts the [quotas](#quotas-consumequota-and-getquota) they define, and lets a product [seed its platform policy](#seedplatformpolicy-the-platform-policy-of-a-product) when it is installed.
 
 ## get: the effective policy
 
@@ -141,10 +143,10 @@ user_budget:
 `limit` and `period` are required when the quota is enabled. Threshold names are unique, `normal` is reserved, and `at` is above 0. The values are checked when they are read: an invalid effective quota fails with `ORG_QUOTA_INVALID`.
 
 The limit is resolved differently from other policy values in two ways:
-- Of several **groups**, the most favorable one wins rather than the last by slug. A group excluding the subject (`enabled: false`) wins, otherwise the highest `limit`. Groups counted over different periods compare their limits prorated by the length of the period (a month averaging 30.44 days, a `window` its `seconds`): 1000 a day wins over 5000 a month. A period `none`, never renewed, loses to any renewed one. On a tie, the first slug in alphabetical order wins. The other fields of the quota (thresholds, period) come from that group.
+- The **role** and the **groups** of the subject compete instead of overriding one another: each exception is applied alone on the organization level, and the most favorable one wins. An exception excluding the subject (`enabled: false`) wins, otherwise the highest `limit`. Exceptions counted over different periods compare their limits prorated by the length of the period (a month averaging 30.44 days, a `window` its `seconds`): 1000 a day wins over 5000 a month. A period `none`, never renewed, loses to any renewed one. On a tie, the role wins, then the first group slug in alphabetical order. The other fields of the quota (thresholds, period) come from the winning exception. The subject's own `user:` exception then applies and always prevails.
 - **`resolve`** limits the exception levels: with `resolve: [user]`, the `role:` and `group:` entries are ignored for this quota.
 
-The platform rules apply last, and the groups are compared once they apply. A `user:` exception at 400 under a plan ceiling at 300 gives 300, with `source: plan`.
+The platform rules apply last, and the role and the groups are compared once they apply. A `user:` exception at 400 under a plan ceiling at 300 gives 300, with `source: plan`.
 
 A `ceiling` on `limit` alone does not bound a quota: an organization entry can still set `enabled: false`, raise the `thresholds` or change the `period`. To cap a quota for real, lock `enabled`, `thresholds` and `period` as well.
 
@@ -210,6 +212,26 @@ Each `consumeQuota` call that crosses at least one threshold emits one `quotas.t
 ```
 
 The product may emit its own business event as well.
+
+### quotas.consumed
+
+Each `consumeQuota` call that changes a counter emits one `quotas.consumed` event in the product workspace, one per subject and quota. These events are the history of the quotas, and what [restores their counters](#restoring-the-counters). Nothing is emitted for a read (`consume: 0`, `getQuota`) nor for a refund of a counter already at 0. Automations cannot emit it, and none is triggered by it:
+
+```json
+{
+  "orgSlug": "acme", "product": "llm-gateway", "policy": "quotas", "quota": "user_budget",
+  "subject": "user:u_123", "delta": 1200000, "used": 41200000, "limit": 50000000,
+  "unit": "micro_usd", "enabled": true, "mode": "warning", "source": "group:sales",
+  "period": { "type": "month", "id": "2026-12" },
+  "periodStart": "2026-12-01T00:00:00.000Z", "resetAt": "2027-01-01T00:00:00.000Z"
+}
+```
+
+- `delta` is the change of the counter: `used` after minus `used` before. A refund is negative, stopped at 0, so the deltas of a period always sum to its counter.
+- `limit` is absent when the quota has no limit: `0` is a limit, which blocks. `unit` is the one the policy declares (`delta`, `used` and `limit` are in it), absent when it declares none.
+- `periodStart` and `resetAt` are absent for a period `none`.
+- The event is sent without being awaited: a broker failure is logged and the consumption still answers, the history then misses that event.
+- Events searches aggregate it under `aggPayload.quotaConsumed.*` (`subject`, `delta`, `period.id`…), apart from the fields of the workspace's own events.
 
 ### validateQuota
 
@@ -295,6 +317,7 @@ The same reads are API routes of the organization, for its admins and its users:
 | `GET …/{quota}/summary` | Same | `quotaSummary` (query `period`) |
 | `GET …/{quota}/subjects/{subject}` | Same, or the subject itself (`user:<own id>`) | `getQuota` for that subject, resolved live |
 | `GET /v2/me/quotas` | A user, in their active organization | `{ org, quotas: [{ product, policy, quota, …getQuota }] }`: the quotas the platform declares, in the current period of each, resolved live |
+| `GET …/{quota}/history` | Same as `…/subjects/{subject}` with `subject`, same as `…/subjects` without | The consumptions over time, read from the `quotas.consumed` events (query `subject`, `interval`, `from`, `to`, `tz`) |
 
 ```bash
 # The subjects in mode "blocked", then the counts by mode
@@ -305,6 +328,29 @@ curl -H "Authorization: Bearer $TOKEN" \
 ```
 
 They answer the same bodies as `listQuotaSubjects` and `quotaSummary` above.
+
+#### History of a quota
+
+The counters keep the current period and the one before. The history reads the `quotas.consumed` events instead, whatever the period of the quota: the sum of the consumptions by `day` (default), `week` or `month`, refunds deducted, for every subject of the organization or one (`subject`).
+
+```bash
+# A member's consumption by day over the last 30 days
+curl -H "Authorization: Bearer $TOKEN" \
+  "$API_URL/v2/orgs/acme/quotas/llm-gateway/quotas/user_budget/history?subject=user:u_123"
+```
+
+```json
+{
+  "interval": "day", "tz": "Europe/Paris", "unit": "micro_usd",
+  "from": "2026-11-11T23:00:00.000Z", "to": "2026-12-11T10:00:00.000Z",
+  "buckets": [{ "start": "2026-12-10T23:00:00.000Z", "delta": 3400000, "events": 12, "subjects": 1 }, …]
+}
+```
+
+- **Intervals** are cut in `tz` (an IANA zone), by default the one of the quota's period at the organization level (UTC when it has none), so that a month of the history matches the counter of that month.
+- **By default**, the last 30 days, 12 weeks or 12 months, whole, the current one included. `to` ends at now at the latest and needs `from`; a span holds at most 400 intervals: a longer one takes a larger interval.
+- `unit` is the one of the most recent consumption, `null` without any. Every interval is listed, the empty ones at 0. `subjects` counts the subjects which consumed in the interval (approximate past a few thousands).
+- `RATE_LIMIT_QUOTA_HISTORY` (api-gateway, 40 per user and minute by default) bounds the calls: each one aggregates the events of the product.
 
 ### Declaring the quotas of a product
 
@@ -346,6 +392,29 @@ Counters live in the runtime's rate-limit Redis (`RATE_LIMITS_STORAGE_*`, the co
 This Redis must run with `maxmemory-policy noeviction`: a Redis evicting keys under memory pressure resets quota counters in silence. The runtime logs a warning at startup when it reads another policy.
 </Warning>
 
+### Restoring the counters
+
+The counters live in Redis only. When that Redis is lost, emptied or replaced, the runtime rebuilds them from the `quotas.consumed` events, without an operator:
+
+- The runtime sets a key, `runtime:quota-sentinel`, once the counters are known to be there. Each pod checks it at startup, then every minute.
+- When it is missing, one pod takes a lock and restores every period still running (not reset yet, or without period) of every declared quota, then sets the key again. The other pods wait for the next minute and find the key.
+- A counter is set to what its events sum to, or to the last counter they carry when an event was lost, and is **never lowered**: a subject who consumed since the loss keeps what was counted. Its mode and the ranking of its period are rebuilt with it.
+- A failed restoration (events or api-gateway out of reach) leaves the key missing: the next minute tries again. A new platform misses the key too, finds nothing to restore, and sets it (one warning in the logs).
+
+Operators can run it again, or for a target, with the internal route of the runtime (not exposed by the api-gateway):
+
+```bash
+curl -X POST -H "x-prismeai-api-key: $INTERNAL_API_KEY" -H "Content-Type: application/json" \
+  "http://prismeai-runtime:3003/sys/quotas/restore" \
+  -d '{ "org": "acme", "product": "llm-gateway", "policy": "quotas", "quota": "user_budget" }'
+```
+
+Each field is optional, and `period` targets a period id (`2026-12`) instead of every period running. The answer counts what was done: `{ quotas, subjects, events, restored, mismatches, skipped }`. `mismatches` counts the subjects whose events do not sum to their last counter: an event lost at emission, or, after the upgrade, a counter of the current period started before this version (its first consumptions have no event; the last counter is kept). `skipped` counts the subjects left as they are because the quota is invalid in the policy of their organization (logged): run the route for that organization once the policy is fixed. A second run changes nothing. `409 ORG_QUOTA_RESTORING` while another restoration runs; the route answers once the restoration is over, which may outlast the timeout of an ingress on a large platform (its result is logged anyway).
+
+- **What is restored**: the consumptions counted since this version, which emits the events. Consumptions of the last few seconds before a restoration, not indexed yet, may be missed.
+- **Requirements**: `INTERNAL_API_KEY`, the same on the api-gateway and the events service. The runtime reads the events through the api-gateway (`POST /v2/quotas/{product}/{policy}/{quota}/consumptions`, reserved to the runtime's service user), which reads the events service with that key. `ORG_QUOTA_CONSUMPTIONS_TIMEOUT` (api-gateway and runtime, the same value, 120000 ms by default) bounds each page.
+- **Upgrade**: deploy the events service first, then the api-gateway, then the runtime. An event stored by an older events service is not aggregated.
+
 ## seedPlatformPolicy: the platform policy of a product
 
 A product creates and updates its own platform policy (its defaults, merge rules, declared quotas and validator) from its DSUL, so that every instance where it is installed has it, without a super admin writing it by hand. Call it when the workspace is imported, for example from an automation triggered by `workspaces.imported`:
@@ -365,6 +434,7 @@ A product creates and updates its own platform policy (its defaults, merge rules
       merge: { mode: default, fields: { user_budget.period: locked } }
       quotas: [user_budget]
       validator: { workspaceSlug: llm-gateway }
+      title: { en: LLM budgets, fr: Budgets LLM }
     output: seed
 ```
 
@@ -375,17 +445,21 @@ A product creates and updates its own platform policy (its defaults, merge rules
 | `merge` | object | no | Platform merge rules (`mode`, `fields`) |
 | `quotas` | string[] | no | Quotas the policy declares, listed by `/v2/me/quotas` |
 | `validator` | object | no | `{ workspaceSlug, automationSlug? }`, which must be the workspace running. None by default: declare it once its `org-policy-validate` automation exists, otherwise every organization write of the policy answers 503 |
+| `title` | object | no | Display name of the policy by language, `{ en: …, fr: … }` (at most 20 languages, 100 characters each), shown to admins in AI Governance. Left out, the seed writes the policy without one; a change of title updates it like any other field |
+| `fillMissing` | boolean | no | Add missing document fields, merge rules, quota declarations and title translations while preserving saved values. Defaults to `false`. |
+
+When `fillMissing` writes to an existing policy, the Runtime becomes its last writer. Keep passing `fillMissing` on later imports to preserve administrator settings.
 
 Returns `{ action, version }`, `action` being:
 
 | Action | When |
 |---|---|
 | `created` | The platform policy did not exist |
-| `updated` | The parameters differ from the policy, which only seeds ever wrote |
+| `updated` | The seed replaces its own defaults or fills missing fields |
 | `unchanged` | The parameters match the policy: nothing is written, no event is emitted |
 | `skipped` | Someone else (a super admin) wrote the policy last: it is left as is |
 
-A platform policy a super admin edited is **never overwritten** by a later version of the product. To give it back to the product, a super admin deletes it (`DELETE /v2/orgs/platform/policies/<product>/<name>`): the next seed creates it again. Every write is conditioned on the version read, so two runtime pods seeding at once create the policy once.
+By default, the seed skips a policy edited by a super admin. With `fillMissing: true`, an import can add a new default or merge rule to that policy and preserve the existing configuration. Every write uses the version read, so concurrent seeds create a policy only once.
 
 Only a workspace the instance lists in `PRIVILEGED_WORKSPACES` with `orgPolicies.seed` can seed, and only the policies listed there; any other answers `ORG_POLICY_FORBIDDEN`:
 
