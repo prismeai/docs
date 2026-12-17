@@ -100,7 +100,7 @@ A publish writes these workspace assets and settings:
 |---|---|---|
 | `assets/src/` | The page sources | `private` |
 | `assets/dist/app/bundle.js` | The app bundle, replaced in place at every publish | The access selected in step 3, and the organizations and groups of step 4 |
-| `assets/dist/public/` | The prerendered public pages, their hydration script, and `sitemap.xml`. A page is public when it declares `access: 'public'`, or when the app is **Public** and the page does not declare `access: 'private'`. | `public` |
+| `assets/dist/public/` | The prerendered public pages, their hydration script, `sitemap.xml`, the [404 page](#404-page), and the [files of `src/public/`](#files-at-the-root-of-the-site). A page is public when it declares `access: 'public'`, or when the app is **Public** and the page does not declare `access: 'private'`. | `public` |
 | `config.value.bundles.<workspace-slug>` | The relative bundle path `assets/dist/app/bundle.js`, the version, and the access | Workspace configuration |
 
 The organizations and groups of a private app are [bindings](/products/ai-builder/assets#share-a-private-asset-with-organizations-and-groups) of its bundle asset: they belong to the environment, are kept on every publish, and are never replaced by an import into an environment that already has some.
@@ -109,17 +109,55 @@ An app published before these access levels keeps its access on its next publish
 
 A publish also removes from `assets/dist/public/` the prerendered files it did not write, such as the page of a route that was deleted or made private, so that they are no longer served. If some of them can't be removed, the dialog says so: publish again to remove them.
 
+The links between prerendered pages are relative to the page, so the site works wherever it is served: under the API URL (`/v2/workspaces/<workspace-slug>/assets/dist/public/`) or at the root of another host, with or without JavaScript. Pages published before keep links to the API URL until you publish them again.
+
+### Files at the root of the site
+
+To serve your own files with the site, such as `robots.txt`, `.well-known/security.txt`, or a favicon, create them in the page editor under `src/public/`, for example `src/public/robots.txt`. Every publish copies them as they are into `assets/dist/public/`, at the same path (`assets/dist/public/robots.txt`), so the next publish keeps them. A file you remove from `src/public/` is removed from the site at the next publish.
+
+- They are `public`, whatever the access of the app.
+- Images and fonts, such as `favicon.ico` or `img/logo.png`, are copied byte for byte from their source asset (`assets/src/src/public/favicon.ico`) and served with the type of their extension. To add one, [upload it as an asset](/products/ai-builder/assets) at this path.
+- Other binary files, such as PDF, archive, audio, or video files, are not published. Upload them to another folder of the assets.
+- A file at a path the publish writes itself, such as a page or `sitemap.xml`, is replaced by the generated file.
+
+### 404 page
+
+A page at `src/pages/404.tsx` is prerendered to `assets/dist/public/404.html` when it is public, like the other pages, and is left out of `sitemap.xml`. It is a static page, without hydration, and its links start at the root of the host (`/about/`): it is meant for a site served at the root of a domain, which answers an unknown URL with it. Under the API URL, an unknown URL returns the `404` of the API.
+
 The workspace configuration stores the bundle as a relative path, resolved against the API host of the environment that serves the app, so a workspace imported into another environment serves its own copy of the bundle.
 
 Prerendered pages use CSS and a hydration script served by the platform. When the platform serves a newer version of these files, the **Publish** button shows a badge and the dialog shows `A newer version of the platform files used by your pages is available: publish again to use it.` When the version used by the pages is no longer served, the dialog shows `These pages use a platform file version that is no longer served: publish them again.` In both cases, publish the pages again.
 
+### Absolute URLs of prerendered pages
+
+Search engines and link previews need absolute URLs: the canonical URL, the alternate language versions, and the Open Graph URL and images of a page, and the URLs of `sitemap.xml`. Write them in the page `metadata` as paths from the site root, and they are made absolute on the URL the site is served on:
+
+```tsx
+export const metadata = {
+  title: 'Our offer',
+  openGraph: { url: '/fr/offre/', images: '/images/offre.png' },
+  alternates: {
+    canonical: '/fr/offre/',
+    languages: { fr: '/fr/offre/', en: '/en/offer/' },
+  },
+}
+```
+
+A site served on its own domain gets URLs on that domain (`https://www.example.com/fr/offre/`), and the same site served by the API gets URLs under the API (`https://<api-host>/v2/workspaces/<workspace-slug>/assets/dist/public/fr/offre/`). Pages are served as folders: end a page path with `/`, as in the sitemap. An absolute URL (`https://…`) is kept as written.
+
+Pages published before this behavior keep their URLs as written: publish them again.
+
+A cache placed in front of the API gateway, as in some on-premise installations, must include the host in its cache key: otherwise a page cached for one domain is served to another with the URLs of the first.
+
 ### Prerendered pages and the visitor session
 
-Prerendered pages are served by the API in a sandbox, isolated from the API and from the platform: they never get the session of their visitor. A prerendered page:
+Prerendered pages are served by the API in a sandbox, isolated from the API and from the platform: they never get the session of their visitor. A prerendered page served by the API:
 
 - can call a webhook or the API without session, with `fetch()` without credentials or with an HTML form, for example to send a contact form to a public webhook;
 - cannot call a webhook or the API with the session of a signed-in visitor, so it cannot show content specific to this visitor;
 - cannot use `localStorage`, `sessionStorage`, or `document.cookie`, which throw an error in the sandbox.
+
+On a [custom domain](/products/ai-builder/workspaces#custom-domains), the site has its own origin, without sandbox: it can use `localStorage` and cookies, still without the session of the visitor.
 
 A page that calls an automation with the session of the visitor, or that reads their data, must be opened through the app: `https://<platform-host>/p/<workspace-slug>/<page-path>` or `https://<platform-host>/apps/<workspace-slug>/<page-path>`. The same page code runs there with the session of the signed-in visitor. To combine both, keep the public content in the prerendered page and link its signed-in actions to the app URL of the page.
 
@@ -223,6 +261,18 @@ async function deployWorkspace(sourceId, targetId, accessToken) {
 
 deployWorkspace('source-workspace-id', 'target-workspace-id', 'your-access-token');
 ```
+
+### App publication on import
+
+When the imported workspace publishes an app, its `.import.yml` names the app, and the import publishes it again from the target workspace. The app slug decides whether it can:
+
+| App slug | App published by an import |
+|---|---|
+| Free, or already published by the target workspace | Yes |
+| Published by an app whose workspace was deleted | Yes: the target workspace takes the slug over |
+| Published by another existing workspace | Only by a [platform bulk import](/products/ai-builder/versioning#bulk-import) or a bulk archive import run by a super admin, which follow the app slugs renamed upstream |
+
+When the app is not published, the files are still imported and the `workspaces.imported` event lists an `AppPublishSkipped` warning. To publish the app from the target workspace anyway, a super admin publishes it with `POST /v2/apps?force=true`. The `apps.published` event of a publication that takes a slug over gives the previous workspace in `takenOverFrom`.
 
 ## CI/CD deployment
 
@@ -541,6 +591,10 @@ Manage differences between environments:
     - For Platform bulk imports, check the detailed errors list in **workspaces.bulkImport.completed** event.  
     - For bulk archive imports, check the same detailed errors list in **prismeai-workspaces** container logs.  
     - Individual workspace import errors an also be checked in the **workspaces.imported** event emitted in their activity feed.  
+
+    **Issue: App not published after an import**
+
+    The `workspaces.imported` event lists an `AppPublishSkipped` warning: another existing workspace publishes this app slug. See [App publication on import](#app-publication-on-import).
   </Accordion>
   
   <Accordion title="Rollback Procedures">
